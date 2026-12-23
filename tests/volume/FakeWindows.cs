@@ -2,7 +2,7 @@
 // endpoint guard and state publisher are compiled from the application.
 namespace SoundLink.Media
 {
-    internal static class DesktopLaunchers
+    internal abstract class DesktopLaunchers
     {
         public static IEnumerable<ILaunchTarget> Installed() => [];
     }

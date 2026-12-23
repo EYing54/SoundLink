@@ -1,6 +1,6 @@
 # SoundLink 通信协议 v1
 
-本文记录 0.3.0 的实际实现。代码入口包括 Windows 的 `Transport/LinkServer.cs`、`Transport/Handshake.cs`、`Protocol.cs` 以及 Android 的 `transport/`、`MediaProtocol.kt`、`RemoteViewModel.kt`。电脑后台保存实际的媒体状态，手机发出播放指令。
+本文记录 0.4.0 的实际实现。代码入口包括 Windows 的 `Transport/LinkServer.cs`、`Transport/Handshake.cs`、`Protocol.cs` 以及 Android 的 `transport/`、`MediaProtocol.kt`、`RemoteViewModel.kt`。电脑后台保存实际的媒体状态，手机发出播放指令。
 
 ## 发现与身份
 
@@ -47,9 +47,25 @@
 
 每条 command 使用新的 UUID 和当前 epoch。电脑合并处理中及最近 256 条已完成的同 ID、同原文请求，拒绝复用同 ID 提交不同正文。设备重连时不重放旧播放操作。媒体和选择过期会返回 STALE_MEDIA、STALE_STATE 或 STALE_EPOCH。SOURCE_GONE、UNSUPPORTED、PAUSE_FAILED、PLAY_FAILED、AMBIGUOUS_PLAYBACK、NO_VOLUME、TIMEOUT 等错误分别反馈给操作端。
 
+## 播放器队列与账号歌单
+
+0.4.0 在已认证的同一条 WSS 连接增加 `type=library` 的按需请求。手机提供 v、id、epoch、target 和 action。target 必须是当前会话，或尚无活动会话时电脑声明的启动项。Windows 按本机识别的 launcherId 路由至 Spotify 或 YouTube Music。账号接口不可通过手机配置，歌单内容不加入 state 广播。
+
+| action | 参数和行为 |
+| --- | --- |
+| queue | 读取当前已加载队列 |
+| playlists | Spotify 账号歌单或 Google 当前频道拥有的歌单 |
+| open | key 是歌单行的 id，返回歌单中的曲目 |
+| more | key 是上次返回的 more，读取下一页 |
+| play | key 是可播放行的 id，执行本机绑定的操作。只把成功的点播计入最近控制者 |
+
+回复带原 id、target、action、status、code、可选 hint 和 more，以及 items 数组。行字段为 id、title、artist、current、canOpen、canPlay。id 和 more 均为随机 32 位十六进制操作编号。桌面内存保存其对应的操作，绑定到已认证连接和音源，15 分钟有效，最多保留 4096 个。切换目标或更改授权时整批失效。每分钟最多受理 90 次列表请求，串行操作的单次预算为 10 秒。成功点播按连接和请求 id 去重，保留最近 512 条。常见错误有 AUTH_REQUIRED、NO_DEVICE、DENIED、PREMIUM、OFFLINE、STALE_MEDIA、STALE_STATE、TIMEOUT 和 RATE_LIMIT。手机只接受对应的请求，在 12 秒后停止等待，关闭抽屉时清除浏览状态。
+
+Spotify、Google 登录仅从 Windows 界面发起，浏览器授权使用随机 state、PKCE S256、本机临时监听和三分钟截止时间。Spotify 使用固定的 `127.0.0.1:43819/callback`，Google 使用随机本机端口。只信任代码内固定的厂商端点，忽略导入文件中的 URL。桌面插件连接校验本机 IPv4 监听地址、已连接套接字所属进程和播放器安装位置，拒绝匿名访问模式。账户和插件凭据分别以当前用户 DPAPI 保护，保存在 `%LOCALAPPDATA%\SoundLink\*.dpapi`。不向手机发送令牌、文件路径、播放器设备 ID 或外部歌单 URI。已配对手机仍可浏览已连接账号的私密歌单，Windows 本机同用户进程不在这个隔离边界内。
+
 ## 升级兼容
 
-沿用 v1、原有证书、已配对身份和应用 ID。新配对握手已变更，0.2.0 和 0.3.0 混用不能新配对。请同步更新两端。设备备注保留在电脑，常驻音源偏好按电脑指纹保存在手机。
+沿用 v1、原有证书、已配对身份和应用 ID。0.3.0 设备可沿用配对，但使用在线列表需同步升级两端。0.2.0 与新版不能混用新配对握手。设备备注保留在电脑，常驻音源偏好按电脑指纹保存在手机。
 
 ## 切换和隐私边界
 

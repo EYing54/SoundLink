@@ -15,9 +15,14 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
+import androidx.compose.material.icons.automirrored.rounded.QueueMusic
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.KeyboardArrowUp
+import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -29,6 +34,9 @@ import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
@@ -52,6 +60,8 @@ private class DrawerMotion(
     private val flingSpeed: Float
 ) : NestedScrollConnection {
     var fraction by mutableFloatStateOf(0f)
+        private set
+    var opened by mutableStateOf(false)
         private set
     private var animation: Job? = null
     private var fromScroll = false
@@ -79,10 +89,12 @@ private class DrawerMotion(
     fun settle(open: Boolean) {
         animation?.cancel()
         fromScroll = false
+        if (open || fraction == 0f) opened = open
         val target = if (open) 1f else 0f
         if (fraction == target) return
         animation = scope.launch {
             animate(fraction, target, animationSpec = tween(245)) { value, _ -> fraction = value }
+            opened = open
         }
     }
 
@@ -109,7 +121,8 @@ private class DrawerMotion(
 @Composable
 internal fun PlaylistDrawer(
     enabled: Boolean, edge: Dp, viewport: Dp, source: Source?,
-    onPlay: (Source, QueueItem) -> Unit, content: @Composable () -> Unit
+    onPlay: (Source, QueueItem) -> Unit, library: LibraryBrowser? = null,
+    content: @Composable () -> Unit
 ) {
     val scope = rememberCoroutineScope()
     val density = LocalDensity.current
@@ -119,6 +132,12 @@ internal fun PlaylistDrawer(
     }
     val fraction = motion.fraction
     val expanded = fraction > .5f
+    val provider = source?.libraryName
+    // A cancelled drag, timeline updates and ordinary recompositions do not fetch pages.
+    DisposableEffect(library, motion.opened, source?.id, provider) {
+        if (motion.opened && source != null && provider != null) library?.show(source)
+        onDispose { library?.close() }
+    }
     val dragState = rememberDraggableState { motion.drag(it) }
     val c = MaterialTheme.colorScheme
     val gesture = if (enabled) Modifier.nestedScroll(motion).draggable(
@@ -147,14 +166,20 @@ internal fun PlaylistDrawer(
                     Box(Modifier.size(34.dp, 4.dp).background(c.onSurfaceVariant.copy(alpha = .52f), CircleShape))
                     Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                        Text("播放列表", style = MaterialTheme.typography.labelLarge, maxLines = 1)
-                        val count = source?.queue?.size ?: 0
+                        Text(if (expanded && provider != null) provider else "播放列表",
+                            Modifier.weight(1f, fill = false), style = MaterialTheme.typography.labelLarge,
+                            maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        val count = if (provider == null) source?.queue?.size ?: 0 else 0
                         if (count > 0) Text("· $count", style = MaterialTheme.typography.labelMedium, color = c.primary)
                         Icon(if (expanded) Icons.Rounded.KeyboardArrowDown else Icons.Rounded.KeyboardArrowUp,
                             null, Modifier.size(18.dp), tint = c.onSurfaceVariant)
                     }
                 }
-                if (fraction > 0f) key(source?.id) { QueueContents(source, onPlay) }
+                if (fraction > 0f) key(source?.id) {
+                    if (source != null && provider != null && library != null) {
+                        if (motion.opened && library.belongsTo(source)) LibraryContents(library, edge)
+                    } else QueueContents(source, onPlay)
+                }
             }
         }
     }
@@ -171,7 +196,7 @@ private fun QueueContents(source: Source?, onPlay: (Source, QueueItem) -> Unit) 
         verticalArrangement = Arrangement.spacedBy(3.dp)) {
         if (items.isEmpty()) {
             if (source?.title != null && !source.isLaunchTarget) item {
-                QueueRow(source.title, source.artist, 1, true, null)
+                QueueRow(source.title, source.artist, 1, true, onPlay = null)
             }
             item {
                 val message = when {
@@ -192,16 +217,122 @@ private fun QueueContents(source: Source?, onPlay: (Source, QueueItem) -> Unit) 
 }
 
 @Composable
-private fun QueueRow(title: String, artist: String?, number: Int, current: Boolean, onPlay: (() -> Unit)?) {
+private fun LibraryContents(library: LibraryBrowser, edge: Dp) {
+    val page = library.page
+    val c = MaterialTheme.colorScheme
+    val queueState = rememberLazyListState()
+    val foldersState = rememberLazyListState()
+    val tracksState = key(page.playlist?.id) { rememberLazyListState() }
+    val state = when (page.view) {
+        LibraryView.Queue -> queueState
+        LibraryView.Playlists -> foldersState
+        LibraryView.Tracks -> tracksState
+    }
+    val playing = page.loading == LibraryAction.Play
+    BackHandler(enabled = page.view == LibraryView.Tracks && !playing) { library.back() }
+    LaunchedEffect(page.error, page.loading) {
+        if (page.error != null || page.loading == LibraryAction.Queue || page.loading == LibraryAction.Playlists) {
+            state.scrollToItem(0)
+        }
+    }
+    Row(Modifier.fillMaxWidth().padding(horizontal = 6.dp).height(40.dp),
+        verticalAlignment = Alignment.CenterVertically) {
+        if (page.view == LibraryView.Tracks) {
+            IconButton(onClick = library::back, enabled = !playing, modifier = Modifier.size(36.dp)) {
+                Icon(Icons.AutoMirrored.Rounded.ArrowBack, "返回歌单", Modifier.size(19.dp))
+            }
+            Text(page.playlist?.title.orEmpty(), Modifier.weight(1f), style = MaterialTheme.typography.titleSmall,
+                maxLines = 1, overflow = TextOverflow.Ellipsis)
+        } else {
+            Row(Modifier.weight(1f).height(36.dp).background(c.surfaceContainer, CircleShape).padding(2.dp)) {
+                for (view in listOf(LibraryView.Queue, LibraryView.Playlists)) {
+                    val active = page.view == view
+                    Box(Modifier.weight(1f).fillMaxHeight().clip(CircleShape)
+                        .then(if (active) Modifier.background(c.primaryContainer) else Modifier)
+                        .semantics { selected = active }
+                        .clickable(enabled = !playing, role = Role.Tab) {
+                            if (!active) library.switch(view)
+                        }, contentAlignment = Alignment.Center) {
+                        val roomy = edge >= 244.dp && LocalDensity.current.fontScale <= 1.25f
+                        val label = if (view == LibraryView.Queue) {
+                            if (roomy) "当前队列" else "队列"
+                        } else if (roomy) "我的歌单" else "歌单"
+                        Text(label, maxLines = 1,
+                            style = MaterialTheme.typography.labelLarge, overflow = TextOverflow.Ellipsis,
+                            color = if (active) c.onPrimaryContainer else c.onSurfaceVariant)
+                    }
+                }
+            }
+        }
+        IconButton(onClick = library::refresh, enabled = page.loading == null, modifier = Modifier.size(36.dp)) {
+            if (page.loading != null) CircularProgressIndicator(Modifier.size(17.dp), strokeWidth = 2.dp)
+            else Icon(Icons.Rounded.Refresh, "刷新列表", Modifier.size(20.dp))
+        }
+    }
+    val folders = page.view == LibraryView.Playlists
+    val message = when {
+        page.error != null -> page.error
+        page.loading != null && page.items.isEmpty() -> "正在读取…"
+        page.items.isEmpty() -> {
+            val empty = when (page.view) {
+                LibraryView.Queue -> "当前队列为空。"
+                LibraryView.Playlists -> "账号中暂无可用歌单。"
+                LibraryView.Tracks -> "这张歌单中暂无可用歌曲。"
+            }
+            listOfNotNull(empty, page.hint).joinToString("\n")
+        }
+        page.hint != null -> page.hint
+        page.items.none { it.canPlay || it.canOpen } -> "播放器仅允许查看，暂不支持点播。"
+        else -> null
+    }
+    LazyColumn(Modifier.fillMaxSize(), state = state,
+        contentPadding = PaddingValues(start = 8.dp, end = 8.dp, top = 6.dp, bottom = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(3.dp)) {
+        if (message != null) item {
+            Column(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 6.dp)) {
+                Text(message, Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (page.error != null) c.error else c.onSurfaceVariant)
+                if (page.error != null) TextButton(onClick = library::refresh) { Text("重新加载") }
+            }
+        }
+        itemsIndexed(page.items) { index, entry ->
+            val open = folders && entry.canOpen
+            val play = entry.canPlay && page.loading == null
+            QueueRow(entry.title, entry.artist, index + 1, entry.current, folders, open,
+                directPlay = if (open && play) ({ library.play(entry) }) else null,
+                onPlay = when {
+                    open && page.loading == null -> ({ library.open(entry) })
+                    play -> ({ library.play(entry) })
+                    else -> null
+                })
+        }
+        if (page.more != null) item {
+            TextButton(onClick = library::more, enabled = page.loading == null,
+                modifier = Modifier.fillMaxWidth()) {
+                Text(if (page.loading == LibraryAction.More) "正在加载…" else "加载更多")
+            }
+        }
+    }
+}
+
+@Composable
+private fun QueueRow(
+    title: String, artist: String?, number: Int, current: Boolean,
+    playlist: Boolean = false, canOpen: Boolean = false, directPlay: (() -> Unit)? = null,
+    onPlay: (() -> Unit)?
+) {
     val c = MaterialTheme.colorScheme
     val active = if (current) Modifier.background(c.primaryContainer) else Modifier
-    val play = if (onPlay != null) Modifier.clickable(role = Role.Button, onClickLabel = "播放", onClick = onPlay)
+    val play = if (onPlay != null) Modifier.clickable(role = Role.Button,
+        onClickLabel = if (canOpen) "查看歌单" else "播放", onClick = onPlay)
         else Modifier
     Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(13.dp)).then(active).then(play)
         .heightIn(min = 50.dp).padding(horizontal = 10.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
         Box(Modifier.widthIn(min = 20.dp), contentAlignment = Alignment.Center) {
-            if (current) Icon(Icons.Rounded.GraphicEq, "当前曲目", Modifier.size(19.dp), tint = c.primary)
+            if (playlist) Icon(Icons.AutoMirrored.Rounded.QueueMusic, null, Modifier.size(19.dp), tint = c.primary)
+            else if (current) Icon(Icons.Rounded.GraphicEq, "当前曲目", Modifier.size(19.dp), tint = c.primary)
             else Text(number.toString(), style = MaterialTheme.typography.labelSmall, color = c.onSurfaceVariant)
         }
         Column(Modifier.weight(1f)) {
@@ -211,6 +342,15 @@ private fun QueueRow(title: String, artist: String?, number: Int, current: Boole
             if (!artist.isNullOrBlank()) Text(artist, style = MaterialTheme.typography.bodySmall,
                 color = if (current) c.onPrimaryContainer else c.onSurfaceVariant,
                 maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
+        if (directPlay != null) {
+            IconButton(onClick = directPlay, modifier = Modifier.size(36.dp)) {
+                Icon(Icons.Rounded.PlayArrow, "播放歌单 $title", tint = c.primary)
+            }
+        } else if (canOpen) {
+            Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, null, Modifier.size(18.dp), tint = c.onSurfaceVariant)
+        } else if (playlist && onPlay != null) {
+            Icon(Icons.Rounded.PlayArrow, null, Modifier.size(18.dp), tint = c.primary)
         }
     }
 }

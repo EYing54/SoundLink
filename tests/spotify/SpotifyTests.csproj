@@ -1,0 +1,14 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <OutputType>Exe</OutputType>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+  <ItemGroup>
+    <FrameworkReference Include="Microsoft.AspNetCore.App" />
+    <Compile Include="../../windows/SoundLink/Providers/Contract.cs" Link="Contract.cs" />
+    <Compile Include="../../windows/SoundLink/Providers/DesktopLogin.cs" Link="DesktopLogin.cs" />
+    <Compile Include="../../windows/SoundLink/Providers/Spotify*.cs" />
+  </ItemGroup>
+</Project>

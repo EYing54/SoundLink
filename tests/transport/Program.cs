@@ -37,6 +37,7 @@ await using (var second = new LinkServer(new LinkIdentity(LinkIdentity.CreateCer
 }
 Console.WriteLine(server.Fingerprint);
 using var held = new ClientWebSocket();
+using var library = new LibraryProbe();
 DelayedMedia? delayed = null;
 while (Console.ReadLine() is { } command)
 {
@@ -110,6 +111,13 @@ while (Console.ReadLine() is { } command)
         case "protocol":
             server.OnMessage = CreateProtocol().HandleAsync;
             Console.WriteLine("ok");
+            break;
+        case "library":
+            server.OnMessage = library.Protocol.HandleAsync;
+            Console.WriteLine("ok");
+            break;
+        case "plays":
+            Console.WriteLine(library.Plays);
             break;
         case "exit": return;
         default: throw new ArgumentException();

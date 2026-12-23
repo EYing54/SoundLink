@@ -12,6 +12,10 @@
     <Compile Include="../../windows/SoundLink/Protocol.cs" />
     <Compile Include="../../windows/SoundLink/Media/MediaState.cs" />
     <Compile Include="../../windows/SoundLink/Media/MediaControl.cs" />
+    <Compile Include="../../windows/SoundLink/Providers/Contract.cs" />
+    <Compile Include="../../windows/SoundLink/Providers/LibraryRouter.cs" />
+    <Compile Include="../../windows/SoundLink/Providers/GooglePlaylists.cs" />
+    <Compile Include="../../windows/SoundLink/Providers/DesktopLogin.cs" />
     <FrameworkReference Include="Microsoft.AspNetCore.App" />
     <PackageReference Include="BouncyCastle.Cryptography" Version="2.7.0" />
     <PackageReference Include="System.Security.Cryptography.ProtectedData" Version="10.0.0" />

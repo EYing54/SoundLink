@@ -19,7 +19,10 @@ internal sealed class DesktopLaunchers(Launcher descriptor, string path) : ILaun
 
     internal static string? Identify(string appId, string display)
     {
-        string name = appId.ToLowerInvariant();
+        // Unpackaged Spotify can register its absolute EXE path. Electron
+        // also publishes explicit IDs (the installed desktop app uses
+        // com.github.th-ch.youtube-music). Never launch a reported path.
+        string name = appId[(appId.LastIndexOfAny(['\\', '/']) + 1)..].ToLowerInvariant();
         if (name.Contains("chrome") || name.Contains("msedge") || name.Contains("firefox")) return null;
         if (name.StartsWith("spotifyab.spotifymusic_", StringComparison.Ordinal)) return "launch:spotify";
         return Match(name) ?? Match(display.ToLowerInvariant());
@@ -27,8 +30,9 @@ internal sealed class DesktopLaunchers(Launcher descriptor, string path) : ILaun
         static string? Match(string name) => name switch
         {
             "spotify.exe" or "spotify" or "spotify music" => "launch:spotify",
-            "youtube music.exe" or "youtube music" or "com.github.th-ch.youtube-music" or
-                "pear desktop.exe" or "pear desktop" or "com.github.pear-devs.pear-desktop" => "launch:ytmusic",
+            "youtube music.exe" or "youtube music" or "youtube-music" or "youtube-music.exe" or
+                "com.github.th-ch.youtube-music" or "pear desktop.exe" or "pear desktop" or
+                "pear-desktop" or "com.github.pear-devs.pear-desktop" => "launch:ytmusic",
             "cloudmusic.exe" or "cloudmusic" or "网易云音乐" => "launch:cloudmusic",
             "qqmusic.exe" or "qqmusic" or "qq音乐" => "launch:qqmusic",
             _ => null

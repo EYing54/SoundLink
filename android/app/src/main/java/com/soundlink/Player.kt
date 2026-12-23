@@ -74,7 +74,7 @@ internal fun Player(vm: RemoteViewModel) {
         val edge = (previousEdge * .90f).coerceAtLeast(1.dp)
         val bottom = if (offline) 12.dp else DrawerPeek + DrawerMargin + 4.dp
         val scroll = rememberScrollState()
-        PlaylistDrawer(!offline, edge, h, source, vm::playQueue) {
+        PlaylistDrawer(!offline, edge, h, source, vm::playQueue, vm.library) {
             Column(
                 Modifier.width(width).padding(bottom = bottom)
                     .verticalScroll(scroll, enabled = scroll.maxValue > 0)

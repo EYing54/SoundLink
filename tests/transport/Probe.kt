@@ -1,5 +1,11 @@
 package com.soundlink.transport
 
+import com.soundlink.LibraryAction
+import com.soundlink.LibraryResult
+import com.soundlink.commandPacket
+import com.soundlink.libraryPacket
+import com.soundlink.parseLibraryResult
+import com.soundlink.parseState
 import org.json.JSONObject
 import java.security.KeyPair
 import java.security.KeyPairGenerator
@@ -186,6 +192,72 @@ fun main(args: Array<String>) {
         check(first.exchange(volume.put("id","first"), "result").getString("status") == "ok")
         check(command("active") == phoneId)
         println("PASS last successful controller attribution among multiple phones")
+
+        // Use phone production packet builders and response parsers against
+        // the actual C# protocol and router, with account services substituted.
+        check(command("library") == "ok")
+        val libraryState = parseState(second.exchange(hello, "state"), receivedAt = 0L)
+        val source = checkNotNull(libraryState.current)
+        check(source.libraryName == "Spotify" && source.id == "music")
+        fun request(action: LibraryAction, key: String? = null, target: String = source.id) =
+            checkNotNull(libraryPacket(libraryState.epoch, target, action, key))
+        fun Session.library(packet: JSONObject, expected: String = "OK"): LibraryResult {
+            val reply = exchange(packet, "library")
+            for (field in listOf("id", "target", "action")) {
+                check(reply.getString(field) == packet.getString(field))
+            }
+            check(reply.getString("code") == expected) { "Expected $expected, got $reply" }
+            val provider = if (packet.getString("target") == "music") "Spotify" else "YouTube Music"
+            val parsed = parseLibraryResult(reply, provider)
+            check((expected == "OK") == (parsed.error == null))
+            return parsed
+        }
+        val queue = second.library(request(LibraryAction.Queue))
+        check(queue.hint == "已加载队列" && queue.items.map { it.title } == listOf("夜航", "雨声"))
+        check(queue.items.first().current && !queue.items.last().current)
+        check(queue.items.all { it.artist == "Spotify" && it.canPlay && !it.canOpen && it.id.length == 32 })
+        val more = second.library(request(LibraryAction.More, queue.more))
+        check(more.more == null && more.items.single().title == "清晨")
+        val list = second.library(request(LibraryAction.Playlists)).items.single()
+        check(list.title == "收藏歌单" && list.canOpen && !list.canPlay)
+        val songs = second.library(request(LibraryAction.Open, list.id)).items
+        check(songs.first().title == "星河" && songs.first().canPlay && !songs.last().canPlay)
+        second.library(request(LibraryAction.Play, songs.last().id), "UNSUPPORTED")
+        check(command("active") == phoneId && command("plays").isEmpty())
+        println("PASS WSS library queue, more, playlists, open and read-only rows with Android codecs")
+
+        val play = request(LibraryAction.Play, songs.first().id)
+        first.library(play, "STALE_MEDIA")
+        first.library(request(LibraryAction.More, queue.more), "STALE_MEDIA")
+        val own = first.library(request(LibraryAction.Queue)).items.first().id
+        samePhone.library(request(LibraryAction.Play, own), "STALE_MEDIA")
+        check(command("plays").isEmpty())
+        second.library(play)
+        second.library(play)
+        second.library(request(LibraryAction.Play, queue.items.first().id)
+            .put("id", play.getString("id")), "INVALID_ARGUMENT")
+        check(command("plays") == "Spotify/星河" && command("active") == otherId)
+        println("PASS WSS library handles bound to connection, duplicate play suppressed and controller tracked")
+
+        second.library(request(LibraryAction.Queue).put("epoch", "obsolete"), "STALE_STATE")
+        fun Session.selectOnly(target: String) {
+            val result = exchange(commandPacket(libraryState.epoch, "selectSource", target), "result")
+            check(result.getString("code") == "OK")
+        }
+        second.selectOnly("video")
+        second.library(request(LibraryAction.Play, queue.items.first().id), "STALE_STATE")
+        val videoState = parseState(second.exchange(hello, "state"), receivedAt = 0L)
+        check(videoState.current?.libraryName == "YouTube Music")
+        val videoQueue = second.library(request(LibraryAction.Queue, target = "video"))
+        check(videoQueue.items.all { it.artist == "YouTube Music" })
+        val denied = second.library(request(LibraryAction.Playlists, target = "video"), "AUTH_REQUIRED")
+        check(denied.error == "请先授权自建歌单。")
+        second.library(request(LibraryAction.Play, videoQueue.items.last().id, "video"))
+        second.selectOnly("music")
+        second.library(request(LibraryAction.Play, queue.items.first().id), "STALE_MEDIA")
+        check(command("plays") == "Spotify/星河,YouTube Music/雨声")
+        println("PASS WSS library provider routing, authorization hints and stale selection rejection")
+
         val challenge = JSONObject(command("hold"))
         val oldResponse = checkNotNull(Handshake(pc.id, phone, false).accept(challenge))
         val preRemoval = Session(true)

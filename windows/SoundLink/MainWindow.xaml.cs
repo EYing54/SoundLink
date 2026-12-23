@@ -6,6 +6,7 @@ using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Threading;
 using SoundLink.Media;
+using SoundLink.Providers;
 using SoundLink.Transport;
 using Forms = System.Windows.Forms;
 using MediaState = SoundLink.Media.MediaState;
@@ -37,7 +38,15 @@ public partial class MainWindow : Window
         UpdateCloseHint();
         ApplyTheme();
         _notice.Tick += (_, _) => { _notice.Stop(); Snackbar.Visibility = Visibility.Collapsed; };
-        _protocol = new Protocol(() => _media.State, _media.GetArt, _media.ExecuteAsync);
+        var store = new LibraryStore();
+        _spotify = new SpotifyLibrary(store);
+        _youtube = new YouTubeLibrary(store);
+        _google = new GooglePlaylists(store, _youtube.PlayVideoAsync);
+        _library = new LibraryRouter(() => _media.State, _spotify, _youtube, _google);
+        _protocol = new Protocol(() => _media.State, _media.GetArt, _media.ExecuteAsync, HandleLibrary);
+        SpotifyId.Text = _spotify.ClientId ?? "";
+        CallbackUrl.Text = SpotifyLogin.RedirectUri;
+        YoutubePort.Text = _youtube.Port.ToString();
         _media.Changed += StateUpdated;
         AddHandler(Button.PreviewMouseLeftButtonDownEvent, new MouseButtonEventHandler(PressFeedback), true);
         AddHandler(CheckBox.ClickEvent, new RoutedEventHandler(SwitchFeedback), true);
@@ -126,6 +135,11 @@ public partial class MainWindow : Window
             _tray.Dispose();
         }
         _icon?.Dispose();
+        _authorizing?.Cancel();
+        _library.Dispose();
+        _google.Dispose();
+        _youtube.Dispose();
+        _spotify.Dispose();
         _media.Dispose();
         if (_server != null)
         {
@@ -147,6 +161,8 @@ public partial class MainWindow : Window
 
     private void StateUpdated(MediaState state)
     {
+        if (_exiting) return;
+        _library.Selected(state.Selected);
         if (_server?.ConnectedCount > 0)
         {
             _outgoing = state;

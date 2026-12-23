@@ -7,7 +7,7 @@ from tempfile import TemporaryDirectory
 from zipfile import ZipFile, ZIP_DEFLATED
 
 root = Path(__file__).resolve().parent.parent
-version = '0.3.0'
+version = '0.4.0'
 dist = root / 'dist' / version
 windows = 'SoundLink-Windows-x64'
 app = dist / windows
@@ -24,7 +24,8 @@ for item in [app/'SoundLink.exe', app/'SoundLink.dll', app/'coreclr.dll', apk, r
         raise SystemExit(f'Missing build output or document: {item}')
 
 def put(z, f, name):
-    if f.is_symlink() or f.suffix.lower() in protected:
+    if (f.is_symlink() or f.suffix.lower() in protected | {'.dpapi', '.tmp'}
+            or f.name.lower().startswith('client_secret') or f.name.lower() in {'credentials.json', 'tokens.json'}):
         raise SystemExit(f'Unexpected file: {f}')
     z.write(f, name)
 

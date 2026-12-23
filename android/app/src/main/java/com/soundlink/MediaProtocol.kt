@@ -11,6 +11,68 @@ import java.util.UUID
 internal data class Launcher(val id: String, val app: String, val hint: String)
 internal data class QueueItem(val id: String, val title: String, val artist: String?, val current: Boolean)
 
+internal data class LibraryItem(
+    val id: String, val title: String, val artist: String?,
+    val current: Boolean, val canOpen: Boolean, val canPlay: Boolean
+)
+
+internal data class LibraryResult(
+    val items: List<LibraryItem> = emptyList(), val more: String? = null,
+    val hint: String? = null, val error: String? = null
+)
+
+internal enum class LibraryAction(val wire: String) {
+    Queue("queue"), Playlists("playlists"), Open("open"), More("more"), Play("play")
+}
+
+// The Windows provider issues short-lived opaque references. Titles, provider
+// URLs, file paths and account credentials are never passed back as commands.
+private val libraryKey = Regex("[0-9a-fA-F]{32}")
+private val sessionId = Regex("[A-Za-z0-9_-]{1,96}")
+
+internal fun libraryPacket(
+    epoch: String, target: String, action: LibraryAction, key: String? = null
+): JSONObject? {
+    if (!sessionId.matches(epoch) || (!sessionId.matches(target)
+            && target != "launch:spotify" && target != "launch:ytmusic")) return null
+    val needsKey = action != LibraryAction.Queue && action != LibraryAction.Playlists
+    if (needsKey != (key != null) || key != null && !libraryKey.matches(key)) return null
+    return packet("library").put("id", UUID.randomUUID().toString()).put("epoch", epoch)
+        .put("target", target).put("action", action.wire).apply { if (key != null) put("key", key) }
+}
+
+internal fun libraryError(code: String, provider: String): String = when (code.uppercase()) {
+    "AUTH_REQUIRED" -> "请在电脑端 SoundLink 的设置中授权 $provider，然后刷新。"
+    "OFFLINE" -> "请先在电脑上打开 $provider 并确认网络连接。"
+    "UNSUPPORTED" -> "$provider 当前不提供此列表或操作。"
+    "DENIED" -> "访问被拒绝，请在电脑上检查 $provider 的授权。"
+    "STALE_MEDIA" -> "列表已更新，请刷新后重新选择。"
+    "STALE_STATE", "STALE_EPOCH", "SOURCE_GONE" -> "音源已改变，请重新选择。"
+    "NO_DEVICE" -> "请在电脑的 $provider 上播放一首歌，激活播放设备。"
+    "RATE_LIMIT" -> "请求过于频繁，请稍后刷新。"
+    "TIMEOUT" -> "$provider 响应超时，请稍后重试。"
+    "PREMIUM" -> "此操作需要 $provider Premium 会员。"
+    else -> "$provider 暂时无法完成操作，请稍后重试。"
+}
+
+internal fun parseLibraryResult(data: JSONObject, provider: String): LibraryResult {
+    val hint = data.optionalString("hint")?.take(320)
+    if (data.optString("status") != "ok") {
+        return LibraryResult(error = hint ?: libraryError(data.optString("code"), provider))
+    }
+    val rows = data.optJSONArray("items")
+    val items = buildList {
+        for (i in 0 until (rows?.length() ?: 0).coerceAtMost(1000)) {
+            val row = rows?.optJSONObject(i) ?: continue
+            val id = row.optionalString("id")?.takeIf { libraryKey.matches(it) }.orEmpty()
+            add(LibraryItem(id, row.optionalString("title")?.take(512) ?: "未命名",
+                row.optionalString("artist")?.take(256), row.optBoolean("current"),
+                id.isNotEmpty() && row.optBoolean("canOpen"), id.isNotEmpty() && row.optBoolean("canPlay")))
+        }
+    }
+    return LibraryResult(items, data.optionalString("more")?.takeIf { libraryKey.matches(it) }, hint)
+}
+
 internal data class Source(
     val id: String,
     val app: String,
@@ -31,6 +93,11 @@ internal data class Source(
     val launcherId: String? = null,
     val queue: List<QueueItem> = emptyList()
 ) {
+    val libraryName: String? get() = when (launcherId ?: id) {
+        "launch:spotify" -> "Spotify"
+        "launch:ytmusic" -> "YouTube Music"
+        else -> null
+    }
     val progressAvailable get() = position != null && duration != null
 
     fun estimatedPosition(receivedAt: Long): Long {

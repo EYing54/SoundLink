@@ -69,6 +69,9 @@ class RemoteViewModel internal constructor(application: Application, private val
         private set
     internal var media by mutableStateOf<MediaState?>(null)
         private set
+    internal val library = LibraryBrowser(viewModelScope, {
+        media.takeIf { visible && connection == Connection.Connected }
+    }, ::send)
     internal var artwork by mutableStateOf<ImageBitmap?>(null)
         private set
 
@@ -367,6 +370,7 @@ class RemoteViewModel internal constructor(application: Application, private val
 
     private fun clearSession(keepRound: Boolean = false) {
         stopPinTimer()
+        library.close()
         if (!keepRound) round = null
         retryJob?.cancel()
         timeoutJob?.cancel()
@@ -424,7 +428,8 @@ class RemoteViewModel internal constructor(application: Application, private val
             when (input.optString("type")) {
                 "state" -> acceptState(parseState(input))
                 "art" -> acceptArtwork(input.optString("artId"), input.opt("data") as? String)
-                "result" -> if (input.optString("status") != "ok") {
+                "library" -> library.receive(input)
+                "result" -> if (!library.receive(input) && input.optString("status") != "ok") {
                     notices.trySend(errorText(input.optString("code")))
                 }
             }

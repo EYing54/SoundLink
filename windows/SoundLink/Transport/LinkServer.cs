@@ -329,7 +329,8 @@ public sealed class LinkServer : IAsyncDisposable
                 }
                 if (OnMessage is not { } handler) continue;
                 var reply = await handler(json, abort);
-                if (Envelope(json, "command") && Envelope(reply, "result", success: true))
+                if ((Envelope(json, "command") && Envelope(reply, "result", success: true)) ||
+                    Envelope(reply, "library", success: true, action: "play"))
                 {
                     bool changed;
                     lock (_gate)
@@ -349,6 +350,7 @@ public sealed class LinkServer : IAsyncDisposable
         }
         finally
         {
+            session.Cancel();
             bool removed;
             lock (_gate) removed = _online.Remove(peer);
             if (removed) ClientsChanged?.Invoke();
@@ -358,7 +360,7 @@ public sealed class LinkServer : IAsyncDisposable
     private bool Current(long generation, string phone) =>
         _active && generation >= _invalidated && generation >= _revoked.GetValueOrDefault(phone);
 
-    private static bool Envelope(string json, string type, bool success = false)
+    private static bool Envelope(string json, string type, bool success = false, string? action = null)
     {
         try
         {
@@ -368,6 +370,7 @@ public sealed class LinkServer : IAsyncDisposable
                 obj.TryGetProperty("v", out var v) && v.ValueKind == JsonValueKind.Number &&
                 v.TryGetInt32(out var version) && version == 1 &&
                 obj.TryGetProperty("type", out var t) && t.ValueKind == JsonValueKind.String && t.ValueEquals(type) &&
+                (action == null || (obj.TryGetProperty("action", out var a) && a.ValueKind == JsonValueKind.String && a.ValueEquals(action))) &&
                 (!success || (obj.TryGetProperty("status", out var s) && s.ValueKind == JsonValueKind.String && s.ValueEquals("ok")));
         }
         catch (JsonException) { return false; }

@@ -234,9 +234,15 @@ static async Task TargetValidation()
     foreach (var target in new[] { "launch:chrome", "launch:../app", "file:///unknown", "launch:custom" })
         Equal("sourceGone", await s.Do("selectSource", target));
     Equal("launch:spotify", DesktopLaunchers.Identify("Spotify.exe", ""));
+    Equal("launch:spotify", DesktopLaunchers.Identify(@"C:\Users\test\AppData\Roaming\Spotify\Spotify.exe", ""));
+    Equal("launch:spotify", DesktopLaunchers.Identify("SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify", ""));
     Equal("launch:ytmusic", DesktopLaunchers.Identify("YouTube Music.exe", ""));
+    Equal("launch:ytmusic", DesktopLaunchers.Identify("com.github.th-ch.youtube-music", ""));
+    Equal("launch:ytmusic", DesktopLaunchers.Identify("com.github.pear-devs.pear-desktop", ""));
+    Equal("launch:ytmusic", DesktopLaunchers.Identify(@"C:\Programs\youtube-music\YouTube Music.exe", ""));
     Equal(null, DesktopLaunchers.Identify("Chrome.exe", "Chrome"));
     Equal(null, DesktopLaunchers.Identify("Chrome.exe", "Spotify"));
+    Equal(null, DesktopLaunchers.Identify(@"C:\Program Files\Google\Chrome\Application\chrome.exe", "YouTube Music"));
     Equal("", s.Log);
 }
 

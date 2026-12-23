@@ -19,5 +19,9 @@
 *.p12
 *.tmp
 *.env
+client_secret*.json
+credentials.json
+tokens.json
+*.dpapi
 __pycache__/
 /dist/

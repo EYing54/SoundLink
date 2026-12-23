@@ -10,7 +10,8 @@ namespace SoundLink;
 // The caller dispatches all inputs (including the first half of async handlers)
 // to the UI dispatcher. The desktop UI never issues playback commands.
 internal sealed class Protocol(Func<MediaState> snapshot, Func<string, byte[]?> artwork,
-    Func<string, string?, string?, int?, string?, string?, CancellationToken, Task<string>> execute)
+    Func<string, string?, string?, int?, string?, string?, CancellationToken, Task<string>> execute,
+    Func<JsonElement, CancellationToken, Task<string>>? library = null)
 {
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
     private readonly Dictionary<string, (string Body, Task<string> Reply)> _requests = new();
@@ -55,6 +56,7 @@ internal sealed class Protocol(Func<MediaState> snapshot, Func<string, byte[]?> 
             switch (Text(q, "type"))
             {
                 case "hello": return Encode(snapshot());
+                case "library" when library != null: return await library(q, cancellation);
                 case "getArt":
                     var artId = Text(q, "artId");
                     if (string.IsNullOrEmpty(artId)) return Result(id, "invalidArgument");

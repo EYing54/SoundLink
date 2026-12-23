@@ -2,18 +2,24 @@
 
 用 Android 手机控制同一局域网内 Windows 电脑的播放和总音量。音频始终在电脑播放，手机无需登录云端账号。Windows 窗口只负责设备管理、连接与设置，后台通过系统媒体会话执行手机发来的指令。
 
-**0.3.0 测试版**　[安装与使用](docs/QUICKSTART.md) · [协议和安全边界](docs/PROTOCOL.md) · [验证及限制](docs/TESTS.md)
+**0.4.0 测试版**　[安装与使用](docs/QUICKSTART.md) · [协议和安全边界](docs/PROTOCOL.md) · [验证及限制](docs/TESTS.md)
 
 ## 使用
 
 1. 在电脑安装 Windows x64 版，或完整解压便携包并运行 `SoundLink.exe`。确认设置中的“允许手机连接”已打开。
 2. 在手机安装 APK，打开 SoundLink，点选搜索到的电脑。核对双端显示的指纹，在 15 秒内把电脑独立窗口里的六位 PIN 输入手机。建议两端同时升级。
 3. 打开音乐或视频，滑动音源栏切换控制目标。切换时默认保持原音源的播放状态。要联动播放，可在手机设置中打开“切换音源后自动播放”。
-4. 在手机设置中勾选常驻音源。向上滑动播放页或点击底部横杠可展开播放列表。把音频放进电脑“音乐”目录下的 `SoundLink` 子文件夹，选择“本地音乐”，即可点歌、连续播放并记住进度。
+4. 在电脑设置的“播放列表与授权”中连接 [Spotify 或 YouTube Music](docs/QUICKSTART.md#连接播放器)。手机切到对应音源，上滑打开抽屉，在“当前队列”和“我的歌单”间切换。手机无需输入音乐账号或开发者凭据。
 
 Android 8.0 及以上，Windows 10 2004 及以上 x64。两台设备需能互相访问，路由器的客户端隔离可能影响连接。生成的 Windows 安装程序目前未做代码签名，APK 使用调试签名。
 
 ## 这一版的改动
+
+- Spotify 通过 Web API 获取活跃电脑的播放队列和账号歌单，支持翻页、按歌单位置点播与整张歌单播放。需自备 Spotify 开发者应用 Client ID。播放控制需要 Premium。
+- YouTube Music 通过桌面版 API Server 读取和控制已加载队列。另可授权 Google 只读访问，浏览同一 YouTube 频道的自建歌单，通过桌面插件播放其中的单曲。
+- 两项浏览器登录均由电脑发起，使用 PKCE 和本机回调。授权材料按当前 Windows 用户加密保存。歌单只按需返回给请求它的已配对手机。
+
+## 其他功能
 
 - 播放页缩小封面并上移控制键。圆角抽屉与封面同宽，最大展开位置约为可用高度的 57%。音源名称按焦点平滑放大、变色，点击切换使用 260 毫秒过渡。启动动画时长 920 毫秒。
 - 两端默认跟随系统颜色，另有紫藤、海蓝、松绿、琥珀、蔷薇、靛蓝、珊瑚、青瓷八色。Android 12 以下系统没有 Material 动态配色时使用紫藤。明暗模式单独设置。
@@ -26,7 +32,7 @@ Android 8.0 及以上，Windows 10 2004 及以上 x64。两台设备需能互相
 | 路径 | 内容 |
 | --- | --- |
 | `android/` | Kotlin、Jetpack Compose Material 3、Android NSD、OkHttp、Android Keystore |
-| `windows/SoundLink/` | .NET 10 WPF、Kestrel、GSMTC、Core Audio、本地音乐播放器 |
+| `windows/SoundLink/` | .NET 10 WPF、Kestrel、GSMTC、Core Audio、Providers 播放列表服务与本地音乐播放器 |
 | `tests/` | 媒体、音量、桌面策略、协议、双端环回通信和界面测试 |
 | `scripts/` | 构建、验证、Windows NSIS 安装包及源码归档脚本 |
 
@@ -39,10 +45,10 @@ Android 8.0 及以上，Windows 10 2004 及以上 x64。两台设备需能互相
 ```bash
 bash scripts/verify.sh
 python3 scripts/package.py
-cd dist/0.3.0 && sha256sum -c SHA256SUMS.txt
+cd dist/0.4.0 && sha256sum -c SHA256SUMS.txt
 ```
 
-`dist/0.3.0/Installers/Android/` 和 `dist/0.3.0/Installers/Windows/` 分别存放两端安装包。Git 仓库只包含源码、文档、构建脚本和测试，不包含安装包、设备身份、用户配对记录或签名密钥。
+`dist/0.4.0/Installers/Android/` 和 `dist/0.4.0/Installers/Windows/` 分别存放两端安装包。Git 仓库只包含源码、文档、构建脚本和测试，不包含安装包、设备身份、用户配对记录或签名密钥。
 
 单独构建时可使用以下命令。
 

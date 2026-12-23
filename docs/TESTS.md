@@ -1,4 +1,4 @@
-# SoundLink 0.3.0 验证说明
+# SoundLink 0.4.0 验证说明
 
 ## 复现
 
@@ -10,12 +10,16 @@
 | `dotnet run --project tests/desktop -c Release` | 23 项桌面策略，含登录启动路径、托盘选项、默认配色、旧版偏好、设备高亮和 PIN 倒计时 |
 | `dotnet run --project tests/volume -c Release` | 6 项音量集成和 3 项本地队列集成，含默认输出切换和拒绝失效曲目 |
 | `dotnet run --project tests/protocol -c Release` | 22 项协议检查，含消息长度、错误输入、指令去重、图像大小、固定音源和队列标识 |
-| `bash tests/transport/run.sh` | 真实 TLS WebSocket 环回、Kotlin 与 C# 协议互通、手机请求配对和双端撤销 |
-| `cd android && bash gradlew :app:testDebugUnitTest :app:assembleDebug :app:lintDebug` | 11 项 Android 单元测试、调试 APK 和 Lint |
-| `bash tests/preview/run.sh` | 12 项 Android 模拟界面及交互测试。详见[手势测试](../tests/preview/README.md) |
+| `dotnet run --project tests/library -c Release` | 42 项 Google 本机回调、只读授权、分页、过期凭据、隐私和列表路由检查 |
+| `dotnet run --project tests/spotify -c Release` | 67 项 Spotify 授权回调、刷新、设备核对、歌单点播、重复歌曲、受限内容和限流检查 |
+| `dotnet run --project tests/youtube -c Release` | 15 项桌面插件授权、队列解析、选曲、插入、撤销和进程归属检查 |
+| `bash tests/transport/run.sh` | 真实 TLS WebSocket 环回、Kotlin 与 C# 协议互通、手机请求配对、双端撤销、两种播放器路由和跨连接隔离 |
+| `cd android && bash gradlew :app:testDebugUnitTest :app:assembleDebug :app:lintDebug` | 15 项 Android 单元测试、调试 APK 和 Lint |
+| `bash tests/preview/run.sh` | 14 项 Android 模拟界面及交互测试。详见[手势测试](../tests/preview/README.md) |
 
-## 0.3.0 的验证范围
+## 0.4.0 的验证范围
 
+- Spotify 和 Google 测试使用实际本机 HTTP 回调和模拟浏览器，外部 OAuth、播放器和云端 HTTP 均使用测试响应。未访问用户账号。WSS 环回测试采用真实桌面路由、手机编码和解析，使用模拟播放器。测试不会验证真实账号、设备名称、插件版本、云端权限或配额。
 - 通信测试使用临时证书、JVM 测试密钥和生产握手代码。验证错误证书拒绝、带浏览器 Origin 的升级拒绝、独占配对弹窗请求、真实等待 15 秒超时、错误 PIN、拒绝、60 秒窗口限次、重连、旧握手失效、设备归属和关闭连接时取消在途操作。还验证状态、切换、封面、音量和过期指令。
 - 本地队列使用临时目录和模拟解码器验证。Android 使用 Robolectric 模拟 Android 14 三种尺寸。测试数据及示例封面不进入正式界面。
 - Windows 交叉编译保留 WFO0003 提醒。WPF 清单设置 PerMonitorV2，托盘使用 WinForms。Android Lint 对自定义证书校验器提示复核，另有依赖版本提示。正式连接检查证书有效期和固定指纹。手动探测只提取候选证书并主动拒绝该次握手，之后仍需 PIN 确认。详见[协议说明](PROTOCOL.md)。
@@ -28,3 +32,4 @@
 3. 检查竖屏、横屏、大字体下的点按与连续滑动。关闭自动播放时原播放器应保持原状态。用本地音乐测试点播第二首、自动下一首和重启恢复。
 4. 在不同 Chrome 网页、Spotify 和其他播放器测试跳转。记录应用版本、网页是否直播、是否有跳转范围、执行请求后的实际时间及封面原始分辨率。
 5. 可选用 `SoundLink.exe --self-test` 在当前目录生成离线自检文件和模拟设备预览。它会读取系统 API 的可用性，使用临时证书验证 DPAPI，不会修改启动项、操作播放或开启局域网服务。
+6. 按[授权说明](QUICKSTART.md#连接播放器)连接播放器，核对 Spotify 当前设备、歌单内重复曲目的顺序以及整单播放。YouTube Music 核对插件授权、已加载队列和 Google 频道自建歌单，测试点选队列内外的两首歌曲。断开授权后用旧抽屉点歌，确认不能继续发起操作。

@@ -25,6 +25,7 @@ public partial class MainWindow
         Devices.Visibility = Visibility.Collapsed;
         Settings.Visibility = Visibility.Visible;
         Reveal(Settings);
+        RefreshAccounts();
         UpdateLogin();
         SettingsScroll.ScrollToTop();
         ShowConnection();
