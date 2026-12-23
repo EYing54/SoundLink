@@ -1,0 +1,30 @@
+# SoundLink 0.3.0 验证说明
+
+## 复现
+
+在隔离的 Linux 构建环境中使用 .NET SDK 10.0.405、JDK 21、Gradle 8.11.1、Android SDK 35、Build Tools 35.0.0 和 NSIS 3.11。构建步骤见 [README](../README.md)。
+
+| 命令 | 检查范围 |
+| --- | --- |
+| `dotnet run --project tests/media -c Release` | 50 项媒体策略，含切换竞争、常驻音源、文件筛选、队列、恢复、封面、Chrome 时间线和撤销 |
+| `dotnet run --project tests/desktop -c Release` | 23 项桌面策略，含登录启动路径、托盘选项、默认配色、旧版偏好、设备高亮和 PIN 倒计时 |
+| `dotnet run --project tests/volume -c Release` | 6 项音量集成和 3 项本地队列集成，含默认输出切换和拒绝失效曲目 |
+| `dotnet run --project tests/protocol -c Release` | 22 项协议检查，含消息长度、错误输入、指令去重、图像大小、固定音源和队列标识 |
+| `bash tests/transport/run.sh` | 真实 TLS WebSocket 环回、Kotlin 与 C# 协议互通、手机请求配对和双端撤销 |
+| `cd android && bash gradlew :app:testDebugUnitTest :app:assembleDebug :app:lintDebug` | 11 项 Android 单元测试、调试 APK 和 Lint |
+| `bash tests/preview/run.sh` | 12 项 Android 模拟界面及交互测试。详见[手势测试](../tests/preview/README.md) |
+
+## 0.3.0 的验证范围
+
+- 通信测试使用临时证书、JVM 测试密钥和生产握手代码。验证错误证书拒绝、带浏览器 Origin 的升级拒绝、独占配对弹窗请求、真实等待 15 秒超时、错误 PIN、拒绝、60 秒窗口限次、重连、旧握手失效、设备归属和关闭连接时取消在途操作。还验证状态、切换、封面、音量和过期指令。
+- 本地队列使用临时目录和模拟解码器验证。Android 使用 Robolectric 模拟 Android 14 三种尺寸。测试数据及示例封面不进入正式界面。
+- Windows 交叉编译保留 WFO0003 提醒。WPF 清单设置 PerMonitorV2，托盘使用 WinForms。Android Lint 对自定义证书校验器提示复核，另有依赖版本提示。正式连接检查证书有效期和固定指纹。手动探测只提取候选证书并主动拒绝该次握手，之后仍需 PIN 确认。详见[协议说明](PROTOCOL.md)。
+- 本次没有安装到真实 Android 手机，也没有实际运行 Windows 安装或卸载、修改开机启动、发送系统音量指令或操控用户的播放器。模拟和环回测试无法证明局域网发现、系统解码、真实播放器对进度跳转的响应或应用重启后能否恢复第三方歌单。本次为实现检查和功能回归，未做独立安全审计。
+
+## 真机复核项目
+
+1. 在同一局域网用手机搜索电脑，检查电脑处于托盘状态时的配对弹窗。分别验证过期、拒绝、正确 PIN、重连和任一端取消配对。
+2. 连接两台手机，交替调节音量，确认电脑显示最近发出成功控制指令的设备。验证开机自启动与两个托盘选项的组合。
+3. 检查竖屏、横屏、大字体下的点按与连续滑动。关闭自动播放时原播放器应保持原状态。用本地音乐测试点播第二首、自动下一首和重启恢复。
+4. 在不同 Chrome 网页、Spotify 和其他播放器测试跳转。记录应用版本、网页是否直播、是否有跳转范围、执行请求后的实际时间及封面原始分辨率。
+5. 可选用 `SoundLink.exe --self-test` 在当前目录生成离线自检文件和模拟设备预览。它会读取系统 API 的可用性，使用临时证书验证 DPAPI，不会修改启动项、操作播放或开启局域网服务。

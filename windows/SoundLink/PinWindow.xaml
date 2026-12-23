@@ -1,0 +1,30 @@
+<Window x:Class="SoundLink.PinWindow" x:ClassModifier="internal"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    Title="SoundLink · 手机配对" Icon="SoundLink.ico" WindowStyle="None" ResizeMode="NoResize"
+    Width="358" SizeToContent="Height" ShowInTaskbar="False" Topmost="True" ShowActivated="False"
+    WindowStartupLocation="CenterScreen" PreviewKeyDown="WindowKey" UseLayoutRounding="True"
+    FontFamily="Segoe UI Variable Text, Microsoft YaHei UI, Segoe UI" FontSize="14"
+    Foreground="{DynamicResource Text}" Background="{DynamicResource Surface}">
+    <Border BorderBrush="{DynamicResource Subtle}" BorderThickness="1" Padding="24">
+        <StackPanel>
+            <DockPanel MouseLeftButtonDown="DragHeader" Background="Transparent">
+                <TextBlock x:Name="TimeLeft" DockPanel.Dock="Right" FontWeight="SemiBold" Foreground="{DynamicResource Accent}"/>
+                <TextBlock Text="SoundLink  ·  手机配对" FontSize="18" FontWeight="SemiBold"/>
+            </DockPanel>
+            <Border Height="4" Background="{DynamicResource High}" Margin="0,16" CornerRadius="2">
+                <Border Background="{DynamicResource Accent}" RenderTransformOrigin="0,0.5" CornerRadius="2">
+                    <Border.RenderTransform><ScaleTransform x:Name="Remaining"/></Border.RenderTransform>
+                </Border>
+            </Border>
+            <TextBlock Text="核对设备指纹后，在手机上输入 PIN 码。" Foreground="{DynamicResource Muted}"/>
+            <Border Background="{DynamicResource Soft}" Margin="0,14" Padding="0,10" CornerRadius="18">
+                <TextBlock x:Name="Code" Foreground="{DynamicResource OnSoft}" TextAlignment="Center"
+                           FontWeight="SemiBold" FontSize="42" Typography.NumeralAlignment="Tabular"/>
+            </Border>
+            <TextBlock x:Name="ComputerId" Foreground="{DynamicResource Muted}" FontSize="13"/>
+            <TextBlock x:Name="PhoneId" Foreground="{DynamicResource Muted}" FontSize="13" Margin="0,4,0,20"/>
+            <Button Style="{StaticResource Filled}" Content="拒绝配对" Click="RejectClick"/>
+        </StackPanel>
+    </Border>
+</Window>

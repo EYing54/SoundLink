@@ -1,0 +1,54 @@
+# SoundLink
+
+用 Android 手机控制同一局域网内 Windows 电脑的播放和总音量。音频始终在电脑播放，手机无需登录云端账号。Windows 窗口只负责设备管理、连接与设置，后台通过系统媒体会话执行手机发来的指令。
+
+**0.3.0 测试版**　[安装与使用](docs/QUICKSTART.md) · [协议和安全边界](docs/PROTOCOL.md) · [验证及限制](docs/TESTS.md)
+
+## 使用
+
+1. 在电脑安装 Windows x64 版，或完整解压便携包并运行 `SoundLink.exe`。确认设置中的“允许手机连接”已打开。
+2. 在手机安装 APK，打开 SoundLink，点选搜索到的电脑。核对双端显示的指纹，在 15 秒内把电脑独立窗口里的六位 PIN 输入手机。建议两端同时升级。
+3. 打开音乐或视频，滑动音源栏切换控制目标。切换时默认保持原音源的播放状态。要联动播放，可在手机设置中打开“切换音源后自动播放”。
+4. 在手机设置中勾选常驻音源。向上滑动播放页或点击底部横杠可展开播放列表。把音频放进电脑“音乐”目录下的 `SoundLink` 子文件夹，选择“本地音乐”，即可点歌、连续播放并记住进度。
+
+Android 8.0 及以上，Windows 10 2004 及以上 x64。两台设备需能互相访问，路由器的客户端隔离可能影响连接。生成的 Windows 安装程序目前未做代码签名，APK 使用调试签名。
+
+## 这一版的改动
+
+- 播放页缩小封面并上移控制键。圆角抽屉与封面同宽，最大展开位置约为可用高度的 57%。音源名称按焦点平滑放大、变色，点击切换使用 260 毫秒过渡。启动动画时长 920 毫秒。
+- 两端默认跟随系统颜色，另有紫藤、海蓝、松绿、琥珀、蔷薇、靛蓝、珊瑚、青瓷八色。Android 12 以下系统没有 Material 动态配色时使用紫藤。明暗模式单独设置。
+- 电脑主界面标出已配对、在线和当前控制设备。可设置登录后自启动、启动后隐藏到托盘、点关闭后隐藏到托盘。支持手机发起配对、指纹核对、限次、到期失效和双端取消授权。
+- 提升封面编码质量，长边上限由 640 提至 1280 像素。Chrome 会话在有明确可跳转范围、缺少能力标记时可尝试跳转，客户端按实际结果反馈。
+- 本地音乐支持完整队列。外部音源的控制和最近歌单恢复取决于软件本身，详见[软件兼容表](docs/QUICKSTART.md#软件兼容表)。
+
+## 项目结构
+
+| 路径 | 内容 |
+| --- | --- |
+| `android/` | Kotlin、Jetpack Compose Material 3、Android NSD、OkHttp、Android Keystore |
+| `windows/SoundLink/` | .NET 10 WPF、Kestrel、GSMTC、Core Audio、本地音乐播放器 |
+| `tests/` | 媒体、音量、桌面策略、协议、双端环回通信和界面测试 |
+| `scripts/` | 构建、验证、Windows NSIS 安装包及源码归档脚本 |
+
+## 从源码构建
+
+准备 Bash、Python 3.9+、curl、sha256sum、.NET 10 SDK、JDK 21、Android SDK 35、Build Tools 35.0.0、Gradle 8.11.1 和 NSIS 3.11。设置 `ANDROID_HOME`、`GRADLE_HOME`，把 `dotnet`、`java`、`makensis` 加入 PATH。首次构建需要下载依赖。Android 的 JVM 目标为 17。Windows 使用 `net10.0-windows10.0.19041.0` 和 `win-x64`。
+
+在干净的工作目录中执行以下命令。验证脚本运行测试、编译两端、校验 APK 并渲染模拟设备预览。打包脚本生成 Windows 安装程序、便携包、源码包和文件摘要。
+
+```bash
+bash scripts/verify.sh
+python3 scripts/package.py
+cd dist/0.3.0 && sha256sum -c SHA256SUMS.txt
+```
+
+`dist/0.3.0/Installers/Android/` 和 `dist/0.3.0/Installers/Windows/` 分别存放两端安装包。Git 仓库只包含源码、文档、构建脚本和测试，不包含安装包、设备身份、用户配对记录或签名密钥。
+
+单独构建时可使用以下命令。
+
+```bash
+dotnet publish windows/SoundLink/SoundLink.csproj -c Release -r win-x64 --self-contained true
+(cd android && bash gradlew :app:assembleDebug :app:testDebugUnitTest :app:lintDebug)
+```
+
+Android APK 位于 `android/app/build/outputs/apk/debug/app-debug.apk`。Windows 下可在 Android 工程目录用 `.\gradlew.bat` 调用 Gradle。

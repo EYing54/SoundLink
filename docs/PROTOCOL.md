@@ -1,0 +1,58 @@
+# SoundLink 通信协议 v1
+
+本文记录 0.3.0 的实际实现。代码入口包括 Windows 的 `Transport/LinkServer.cs`、`Transport/Handshake.cs`、`Protocol.cs` 以及 Android 的 `transport/`、`MediaProtocol.kt`、`RemoteViewModel.kt`。电脑后台保存实际的媒体状态，手机发出播放指令。
+
+## 发现与身份
+
+- Windows DNS-SD 发布 `_soundlink._tcp.local`，TXT 的 `v` 为 `1`，`id` 为 TLS 叶证书原始 DER 的 SHA-256 小写十六进制字符串。默认 TCP 端口 42818，冲突时取动态端口。Android NSD 先过滤不符合局域网策略的地址，同一电脑保留多个候选，优先选局域网 IPv4。缓存地址尝试与发现并行，每轮发现窗口为 18 秒。地址证书不符时继续寻找原指纹，已验证身份的电脑明确拒绝授权时显示重新配对入口。手动地址仅接受局域网 IPv4 和可选端口。
+- 客户端直连 `wss://<局域网地址>:<端口>/link/v1`。OkHttp 使用固定逻辑主机名并直接解析到指定 IP，禁用代理与跳转。服务端只处理来自本地地址、不带 Origin 的 HTTPS WebSocket 升级请求。名称、IP 和发现记录均不足以授权。
+- 身份验证采用固定电脑证书、手机签名挑战与首次 PIN 配对。与早期方案有一处调整，手机使用 Android Keystore 中不可导出的 P-256 私钥签名，应用层验证签名，无需为手机签发 TLS 客户端证书。Windows 使用当前用户的 DPAPI 加密保存电脑证书及已配对手机的公钥指纹。
+- 搜索提供候选证书指纹。手动地址会先探测证书，在得到候选指纹后主动拒绝探测握手，再按指纹发起正式连接。首次配对通过 J-PAKE 将候选电脑身份、手机公钥和 PIN 绑定。只有配对通过后才会记住电脑身份，后续重连严格核对固定指纹。
+
+## 握手
+
+所有帧均为 UTF-8 JSON 文本。电脑限制每条上行消息为 16 KiB，握手外层最多 25 秒，PIN 交换另设 15 秒硬截止。每个已认证连接在一秒计数窗口内最多处理 60 条消息，超过上限就断开。握手中的字段 `wire` 与后续媒体消息的 `type` 分开解析。
+
+1. 电脑发 `challenge` 和 Base64 编码的 32 字节随机 `nonce`。手机回 `requestPairing` 或 `resume`、Base64 SPKI 公钥 `key` 和 Base64 DER 签名 `signature`。签名对象为 ASCII 字符串 `soundlink/v1/{电脑证书指纹}/{nonce}/{key}`，算法 SHA256withECDSA。
+2. 重连要求签名有效且公钥摘要已获授权。新配对由手机发起。电脑同一时间只接受一个请求，每个服务实例在 60 秒内最多生成五次 PIN。六位随机数字保留前导零，独立弹窗显示 15 秒。电脑发送 `pinRequired` 和剩余毫秒 `expiresInMs`。手机提示用户核对双方指纹，输入 PIN 后发送 `confirm`。配对仅在原连接上有效，一次验证后作废。成功、超时、拒绝、断开和关闭接收都会结束本次请求。
+3. 双端使用 Bouncy Castle 的 J-PAKE 实现。参加者分别为 `windows-{电脑证书摘要}` 与 `android-{手机公钥摘要}`。按 `jp1`、`jp2`、`jp3` 交换参数和确认值。`values` 为大端有符号整数的 Base64 数组，长度分别为 6、3、1。PIN 不放入消息，不保存为重连口令。
+4. 验证通过后电脑发 `ready`。失败返回 `denied` 或断开。客户端收到 ready 再发 hello。电脑可移除单个公钥或移除全部配对。单独移除会断开该公钥的全部连接并阻止撤销前的握手生效。关闭接收保留许可列表。撤销或停止服务会取消对应连接的命令，取消信号沿 WPF 调度、协议处理、排队等待、播放器确认和音量写入传递。已经交给系统执行的动作无法撤回。
+5. 手机撤销时移除保存的连接信息，使用独立的已认证连接发送 `{"v":1,"type":"unpair"}`。电脑只按此连接的公钥撤销，任何传入目标都不能指定其他手机。保存后发送 `unpaired` 并断开。手机最多等待六秒，然后尝试删除 Keystore 密钥。电脑未确认时手机显示提示，用户可在电脑端清理残留记录。
+
+## 媒体消息
+
+下列为示例，实际标识符由运行中的程序生成。
+
+```json
+{"v":1,"type":"hello"}
+{"v":1,"type":"state","epoch":"bootA","seq":27,"selected":"s1","volume":42,"volumeEpoch":"out1","sources":[{"id":"s1","app":"Spotify","title":"暮色航线","artist":"SoundLink","mediaId":"m1","artId":"art1","isIcon":false,"playback":"playing","positionMs":93000,"durationMs":231000,"rate":1,"canPlay":true,"canPause":true,"canPrevious":true,"canNext":true,"canSeek":true}]}
+{"v":1,"type":"command","epoch":"bootA","id":"req1","action":"seek","target":"s1","mediaId":"m1","value":100000}
+{"v":1,"type":"result","id":"req1","status":"ok","code":"OK","seq":28}
+{"v":1,"type":"getArt","artId":"art1"}
+{"v":1,"type":"command","epoch":"bootA","id":"req2","action":"setVolume","value":30,"volumeEpoch":"out1"}
+{"v":1,"type":"command","epoch":"bootA","id":"req3","action":"pause","target":"s1","mediaId":"m1"}
+```
+
+| 消息或动作 | 字段和行为 |
+| --- | --- |
+| hello / state | 初次返回完整状态，有变更时继续推送完整状态。客户端在同一连接只应用同一 epoch 下更新的 seq。重连丢弃旧快照和未发送动作。 |
+| play / pause / previous / next | target 指向当前选中会话。客户端在可用时携带 mediaId，电脑在队列取出后再次验证并检查能力位。已换曲时返回 STALE_MEDIA。 |
+| selectSource | target 为新会话。mode 为 autoPlay 或 selectOnly。发送端按自己的设置选择模式。确认结果看 state，两端收到状态后只更新界面。 |
+| launchers / launcherId | state 里的 launchers 是电脑本地生成的启动清单。手机保存所选 ID，按 launcherId 合并运行中的会话。未运行的目标也能通过 selectSource 选择，手机不会提供启动路径和参数。 |
+| queue / playQueue | source.queue 为曲目标识、标题、歌手和当前项标记。目标必须为当前会话，mediaId 必须属于当前队列。列表为空时只展示可用的当前媒体信息。 |
+| seek | target 与 mediaId 均须匹配，value 为相对媒体开头的非负整数毫秒。电脑换算成播放器时间线单位。未知时长或禁止跳转时停用。 |
+| setVolume | value 为 0 至 100 的整数，与媒体会话无关。携带该手势开始时的 volumeEpoch。音频输出变化会重新生成标识，即使音量值未变也会推送快照。标识缺失或已过期返回 STALE_VOLUME。volume 为 -1 表示总音量当前不可用。 |
+| getArt / art | 仅按当前选中音源的 artId 取图。data 为 Base64 字符串或 null。封面重编码为 JPEG，图标为 PNG，每张最多 512 KiB。过期图像不再显示。 |
+| result | status 为 ok 或 error，code 给出原因。seq 表示处理时的状态序号，不能替代新状态。 |
+
+每条 command 使用新的 UUID 和当前 epoch。电脑合并处理中及最近 256 条已完成的同 ID、同原文请求，拒绝复用同 ID 提交不同正文。设备重连时不重放旧播放操作。媒体和选择过期会返回 STALE_MEDIA、STALE_STATE 或 STALE_EPOCH。SOURCE_GONE、UNSUPPORTED、PAUSE_FAILED、PLAY_FAILED、AMBIGUOUS_PLAYBACK、NO_VOLUME、TIMEOUT 等错误分别反馈给操作端。
+
+## 升级兼容
+
+沿用 v1、原有证书、已配对身份和应用 ID。新配对握手已变更，0.2.0 和 0.3.0 混用不能新配对。请同步更新两端。设备备注保留在电脑，常驻音源偏好按电脑指纹保存在手机。
+
+## 切换和隐私边界
+
+默认 selectOnly 只选择目标，必要时启动指定应用或加载本地队列，不发送自动暂停或播放指令。开启 autoPlay 时，先确认原音源暂停再播放新目标。多个其他应用同时播放时不任意选择其中之一暂停。播放器自行启动时的行为由其自己的设置决定。
+
+已授权手机能看到系统媒体会话摘要、受支持的应用清单和加载的本地音乐标题，并能启动清单内的软件、控制播放和默认输出设备总音量。目录名与绝对路径不作为队列字段发送。服务不转发音频或浏览历史，不提供任意文件读取和命令执行。请只在可信局域网使用。局域网内其他设备仍可能发起请求，限流不能彻底防止干扰。此次检查参考 [OWASP WebSocket 指南](https://cheatsheetseries.owasp.org/cheatsheets/WebSocket_Security_Cheat_Sheet.html) 和 [Android Keystore 文档](https://developer.android.com/privacy-and-security/keystore)，验证范围见 [测试说明](TESTS.md)。

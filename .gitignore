@@ -1,0 +1,23 @@
+# Per-machine build and IDE files
+.gradle/
+.kotlin/
+.idea/
+.vs/
+**/local.properties
+**/build/
+**/bin/
+**/obj/
+*.jks
+*.keystore
+*.pfx
+*.user
+*.suo
+*.log
+*.key
+*.pem
+*.dat
+*.p12
+*.tmp
+*.env
+__pycache__/
+/dist/

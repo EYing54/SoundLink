@@ -1,0 +1,524 @@
+package com.soundlink
+
+import android.app.Application
+import android.content.Context
+import android.os.SystemClock
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.core.content.edit
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import com.soundlink.transport.LinkClient
+import com.soundlink.transport.PcDevice
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.receiveAsFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import org.json.JSONObject
+
+internal enum class Panel { Settings, Devices, Pin }
+internal enum class Connection { Offline, Searching, Pairing, Connecting, Connected }
+
+/** A single owner for the socket and all timed retries. The activity can be recreated freely. */
+class RemoteViewModel internal constructor(application: Application, private val client: LinkClient) :
+    AndroidViewModel(application) {
+    constructor(application: Application) : this(application, LinkClient(application))
+
+    private val settings = application.getSharedPreferences("soundlink.ui", Context.MODE_PRIVATE)
+    private val notices = Channel<String>(Channel.CONFLATED)
+    internal val messages = notices.receiveAsFlow()
+    internal var options by mutableStateOf(Options(
+        Palette.entries.firstOrNull { it.name == settings.getString("palette", null) } ?: Palette.System,
+        Appearance.entries.firstOrNull { it.name == settings.getString("appearance", null) } ?: Appearance.System,
+        settings.getBoolean("auto", true), !settings.getBoolean("autoPlay", false)
+    ))
+        private set
+    internal var panel by mutableStateOf(if (client.lastDevice == null) Panel.Devices else null)
+        private set
+    internal var connection by mutableStateOf(Connection.Offline)
+        private set
+    internal var pc by mutableStateOf<PcDevice?>(null)
+        private set
+    internal var saved by mutableStateOf(client.pairedDevices)
+        private set
+    internal var nearby by mutableStateOf<List<PcDevice>>(emptyList())
+        private set
+    internal var pinDevice by mutableStateOf<PcDevice?>(null)
+        private set
+    internal var pinPending by mutableStateOf(false)
+        private set
+    internal var pinSeconds by mutableIntStateOf(0)
+        private set
+    internal var phoneFingerprint by mutableStateOf("")
+        private set
+    internal var pinned by mutableStateOf<Set<String>>(emptySet())
+        private set
+    internal var needsPairing by mutableStateOf<String?>(null)
+        private set
+    internal var searching by mutableStateOf(false)
+        private set
+    internal var discoveryError by mutableStateOf<String?>(null)
+        private set
+    internal var connectionError by mutableStateOf<String?>(null)
+        private set
+    internal var media by mutableStateOf<MediaState?>(null)
+        private set
+    internal var artwork by mutableStateOf<ImageBitmap?>(null)
+        private set
+
+    private var visible = false
+    private var suspendedByUser = false
+    private var resumeDevice: PcDevice? = null
+    private var round: ConnectionRound? = null
+    private var attempt = 0
+    private var retryJob: Job? = null
+    private var timeoutJob: Job? = null
+    private var scanJob: Job? = null
+    private var decodeJob: Job? = null
+    private var pinTimer: Job? = null
+    private var snapshot: MediaState? = null
+    private var requestedArt: String? = null
+    private var artStarted = false
+    private val discovery = Discovery(application, ::foundDevices) { message ->
+        searching = false
+        discoveryError = message
+        advanceRound()
+    }
+
+    init {
+        client.onPinRequired = { device, phone, millis ->
+            if (visible && connection == Connection.Pairing && panel == Panel.Pin) {
+                pinDevice = device
+                pc = device
+                phoneFingerprint = phone
+                pinPending = false
+                timeoutJob?.cancel()
+                val until = SystemClock.elapsedRealtime() + millis
+                pinTimer = viewModelScope.launch {
+                    while (true) {
+                        val left = until - SystemClock.elapsedRealtime()
+                        if (left <= 0) break
+                        pinSeconds = ((left + 999) / 1000).toInt()
+                        delay((left - 1) % 1000 + 1)
+                    }
+                    loseConnection("PAIR:配对已超时，请重新请求")
+                }
+            }
+        }
+        client.onConnected = { device ->
+            if (visible && (connection == Connection.Connecting || connection == Connection.Pairing)) {
+                stopPinTimer()
+                pc = device
+                pinned = settings.getStringSet("pins.${device.id}", null)?.toSet().orEmpty()
+                if (needsPairing == device.id) needsPairing = null
+                round = null
+                stopScan()
+                saved = client.pairedDevices
+                connection = Connection.Connecting
+                pinDevice = null
+                if (panel == Panel.Pin) panel = Panel.Devices
+                connectionError = null
+                if (!client.send(packet("hello").toString())) {
+                    loseConnection("电脑无响应，请检查网络")
+                } else {
+                    setTimeout(12_000L, "获取电脑播放状态超时")
+                }
+            }
+        }
+        client.onDisconnected = { message ->
+            if (connection != Connection.Offline && connection != Connection.Searching) {
+                loseConnection(message)
+            }
+        }
+        client.onMessage = ::receive
+    }
+
+    internal fun onVisible() {
+        if (visible) return
+        visible = true
+        if (panel == Panel.Devices) scan()
+        if (panel == Panel.Pin || suspendedByUser) return
+        val target = resumeDevice ?: client.lastDevice.takeIf { options.autoConnect }
+        resumeDevice = null
+        if (target != null && client.isPaired(target.id)) reconnect(target, immediate = true)
+    }
+
+    internal fun onHidden() {
+        if (!visible) return
+        visible = false
+        // Never save or retry a PIN. Auto-connect off also applies after leaving this screen.
+        resumeDevice = pc?.takeIf { options.autoConnect && connection == Connection.Connected && client.isPaired(it.id) }
+        stopScan()
+        clearSession()
+    }
+
+    override fun onCleared() {
+        visible = false
+        stopScan()
+        clearSession()
+        super.onCleared()
+    }
+
+    internal fun update(next: Options) {
+        val old = options
+        options = next
+        settings.edit {
+            putString("palette", next.palette.name)
+            putString("appearance", next.appearance.name)
+            putBoolean("auto", next.autoConnect)
+            putBoolean("autoPlay", !next.selectOnly)
+        }
+        if (old.autoConnect && !next.autoConnect && connection != Connection.Connected) {
+            retryJob?.cancel()
+            if (connection == Connection.Searching || connection == Connection.Connecting) clearSession()
+            if (panel != Panel.Devices) stopScan()
+        }
+        if (!old.autoConnect && next.autoConnect && visible && connection == Connection.Offline) {
+            client.lastDevice?.let { reconnect(it, immediate = true) }
+        }
+    }
+
+    internal fun open(value: Panel?) {
+        if (value != Panel.Devices) forgetNotice = null
+        if (panel == Panel.Pin && value != Panel.Pin) {
+            pinDevice = null
+            if (connection == Connection.Pairing) clearSession()
+            if (connection == Connection.Offline) suspendedByUser = true
+            connectionError = null
+        }
+        panel = value
+        if (value == Panel.Devices) {
+            saved = client.pairedDevices
+            if (!searching) scan()
+        } else if (round == null) stopScan()
+    }
+
+    internal fun scan() {
+        if (!visible) return
+        stopScan()
+        nearby = emptyList()
+        discoveryError = null
+        searching = true
+        discovery.start()
+        scanJob = viewModelScope.launch {
+            delay(18_000L)
+            stopScan()
+            advanceRound()
+        }
+    }
+
+    private fun stopScan() {
+        scanJob?.cancel()
+        discovery.stop()
+        searching = false
+    }
+
+    private fun foundDevices(devices: List<PcDevice>) {
+        nearby = devices
+        advanceRound()
+    }
+
+    internal fun choose(device: PcDevice) {
+        val target = nearby.firstOrNull { it.id == device.id } ?: device
+        if (connection == Connection.Connected && pc?.id == target.id) {
+            open(null)
+        } else if (target.id != needsPairing && target.id.isNotEmpty() && client.isPaired(target.id)) {
+            // Preserve the saved endpoint as a fallback if an advertisement
+            // for this ID is stale. Discovery candidates are tried first.
+            reconnect(saved.firstOrNull { it.id == target.id } ?: target, immediate = true)
+        } else {
+            requestPin(target)
+        }
+    }
+
+    internal fun requestPin(device: PcDevice) {
+        if (!visible) return
+        connectionError = null
+        pinDevice = device
+        open(Panel.Pin)
+        connect(device, pairing = true)
+    }
+
+    internal fun pair(pin: String) {
+        if (pin.length != 6 || pin.any { it !in '0'..'9' } || connection != Connection.Pairing ||
+            pinSeconds <= 0 || pinPending) return
+        pinPending = true
+        if (!client.providePin(pin)) loseConnection("PAIR:未能验证 PIN，请重新请求")
+    }
+
+    private fun stopPinTimer() {
+        pinTimer?.cancel()
+        pinTimer = null
+        pinSeconds = 0
+        pinPending = false
+        phoneFingerprint = ""
+    }
+
+    internal fun disconnect() {
+        suspendedByUser = true
+        resumeDevice = null
+        connectionError = null
+        clearSession()
+        if (panel == Panel.Devices) scan() else stopScan()
+    }
+
+    internal fun forget(device: PcDevice) {
+        forgetNotice = null
+        val target = nearby.firstOrNull { it.id == device.id } ?: device
+        if (pc?.id == device.id || resumeDevice?.id == device.id) disconnect()
+        if (needsPairing == device.id) needsPairing = null
+        settings.edit { remove("pins.${device.id}") }
+        client.forget(target) { confirmed ->
+            val feedback = if (confirmed) "两端已取消配对" else "手机已取消配对。电脑未确认，可在电脑端移除旧记录"
+            if (panel == Panel.Devices) forgetNotice = feedback else notices.trySend(feedback)
+        }
+        saved = client.pairedDevices
+        connectionError = null
+    }
+
+    internal var forgetNotice by mutableStateOf<String?>(null)
+        private set
+
+    private fun reconnect(device: PcDevice, immediate: Boolean) {
+        if (!visible || !client.isPaired(device.id)) return
+        if (immediate) {
+            attempt = 0
+            suspendedByUser = false
+            beginRound(device)
+            return
+        }
+        if (!options.autoConnect || suspendedByUser || panel == Panel.Pin) return
+        pc = device
+        connection = Connection.Searching
+        retryJob?.cancel()
+        retryJob = viewModelScope.launch {
+            // Back off both address retries and rediscovery on a network with no reachable PC.
+            val wait = (1000L shl attempt.coerceAtMost(5)).coerceAtMost(30_000L)
+            attempt = (attempt + 1).coerceAtMost(5)
+            delay(wait)
+            if (visible && connection == Connection.Searching && options.autoConnect) {
+                beginRound(device)
+            }
+        }
+    }
+
+    private fun beginRound(device: PcDevice) {
+        clearSession()
+        round = ConnectionRound(device)
+        pc = device
+        connection = Connection.Searching
+        if (!searching) scan()
+        advanceRound()
+    }
+
+    // A failed cached address must not terminate an in-flight DNS-SD lookup.
+    // Try each address once while discovery continues, then back off.
+    private fun advanceRound() {
+        val current = round ?: return
+        if (!visible || connection != Connection.Searching) return
+        val next = current.next(nearby)
+        when {
+            next != null -> connect(next, auto = true)
+            searching -> return
+            else -> {
+                clearSession()
+                if (current.mismatch) connectionError = "电脑地址已经变化，未找到身份匹配的设备"
+                reconnect(current.saved, immediate = false)
+            }
+        }
+    }
+
+    private fun connect(device: PcDevice, pairing: Boolean = false, auto: Boolean = false) {
+        if (!visible) return
+        clearSession(keepRound = auto)
+        if (!auto) {
+            stopScan()
+            attempt = 0
+        }
+        suspendedByUser = false
+        pc = device
+        connectionError = null
+        connection = if (pairing) Connection.Pairing else Connection.Connecting
+        pinPending = pairing
+        setTimeout(12_000L, "连接超时，请检查电脑是否允许手机连接")
+        try {
+            val alternatives = if (!pairing) emptyList() else nearby.filter {
+                it.id == device.id && (it.host != device.host || it.port != device.port)
+            }
+            client.connect(device, pairing, alternatives)
+        } catch (_: Exception) {
+            loseConnection("无法连接，请检查电脑地址与网络")
+        }
+    }
+
+    private fun setTimeout(millis: Long, message: String) {
+        timeoutJob?.cancel()
+        timeoutJob = viewModelScope.launch {
+            delay(millis)
+            loseConnection(message)
+        }
+    }
+
+    private fun clearSession(keepRound: Boolean = false) {
+        stopPinTimer()
+        if (!keepRound) round = null
+        retryJob?.cancel()
+        timeoutJob?.cancel()
+        decodeJob?.cancel()
+        connection = Connection.Offline
+        pc = null
+        media = null
+        snapshot = null
+        pinned = emptySet()
+        requestedArt = null
+        artStarted = false
+        artwork = null
+        client.disconnect()
+    }
+
+    private fun loseConnection(reason: String) {
+        val old = pc
+        val pairing = connection == Connection.Pairing || reason.startsWith("PAIR:")
+        val authorization = reason.startsWith("AUTH:")
+        val denied = authorization || pairing || reason.startsWith("PROTOCOL:")
+        val message = reason.removePrefix("PAIR:").removePrefix("AUTH:").removePrefix("PROTOCOL:")
+            .removePrefix("FINGERPRINT:").removePrefix("UNREACHABLE:").trim().ifEmpty { "电脑已断开" }
+        val current = round
+        if (!denied && current != null && visible) {
+            if (reason.startsWith("FINGERPRINT:")) current.mismatch = true
+            clearSession(keepRound = true)
+            connectionError = message
+            pc = current.saved
+            connection = Connection.Searching
+            advanceRound()
+            return
+        }
+        clearSession()
+        connectionError = message
+        saved = client.pairedDevices
+        if (pairing && old != null) pinDevice = old
+        if (authorization && old != null) needsPairing = old.id
+        if (denied) suspendedByUser = true
+        if (authorization && visible && panel == null) open(Panel.Devices)
+        if (!denied && old != null && visible && options.autoConnect && !suspendedByUser) {
+            reconnect(old, immediate = false)
+        }
+        if (panel == null && attempt == 0) notices.trySend(message)
+        if (panel == Panel.Devices && connection == Connection.Offline && !searching) scan()
+    }
+
+    private fun receive(text: String) {
+        if (!visible || connection !in listOf(Connection.Connected, Connection.Connecting)) return
+        try {
+            val input = JSONObject(text)
+            if (input.optInt("v") != 1) {
+                loseConnection("PROTOCOL:版本不兼容，请更新两端的 SoundLink")
+                return
+            }
+            when (input.optString("type")) {
+                "state" -> acceptState(parseState(input))
+                "art" -> acceptArtwork(input.optString("artId"), input.opt("data") as? String)
+                "result" -> if (input.optString("status") != "ok") {
+                    notices.trySend(errorText(input.optString("code")))
+                }
+            }
+        } catch (_: Exception) {
+            loseConnection("PROTOCOL:无法识别电脑端的消息，请检查版本")
+        }
+    }
+
+    private fun acceptState(next: MediaState) {
+        val old = media
+        if (old != null && (old.epoch != next.epoch || old.seq >= next.seq)) return
+        if (old == null) {
+            timeoutJob?.cancel()
+            attempt = 0
+            connection = Connection.Connected
+            connectionError = null
+            if (panel == Panel.Devices || panel == Panel.Pin) open(null)
+        }
+        snapshot = next
+        media = next.withPins(pinned)
+        val id = next.current?.artId
+        if (id != requestedArt) {
+            decodeJob?.cancel()
+            artwork = null
+            requestedArt = id
+            artStarted = false
+            if (id != null && !client.send(packet("getArt").put("artId", id).toString())) {
+                loseConnection("无法获取封面，正在检查连接")
+            }
+        }
+    }
+
+    private fun acceptArtwork(id: String, data: String?) {
+        if (data == null || requestedArt != id || artStarted) return
+        artStarted = true
+        decodeJob = viewModelScope.launch {
+            val decoded = withContext(Dispatchers.Default) { decodeArtwork(data) }
+            if (requestedArt == id && media?.current?.artId == id) artwork = decoded
+        }
+    }
+
+    internal fun setPinned(id: String, enabled: Boolean) {
+        val device = pc ?: return
+        val raw = snapshot ?: return
+        if (raw.launchers.none { it.id == id }) return
+        pinned = if (enabled) pinned + id else pinned - id
+        settings.edit { putStringSet("pins.${device.id}", pinned) }
+        media = raw.withPins(pinned)
+        if (enabled && id == "launch:local" && raw.selected == null) {
+            // Load the only available queue before the first press on Play.
+            send(commandPacket(raw.epoch, "selectSource", id, selectOnly = true))
+        }
+    }
+
+    internal fun playQueue(source: Source, item: QueueItem) {
+        val state = media ?: return
+        if (state.selected == source.id && state.current?.queue?.any { it.id == item.id } == true) {
+            send(commandPacket(state.epoch, "playQueue", source.id, item.id))
+        }
+    }
+
+    internal fun changeSource(id: String) {
+        val state = media ?: return
+        // Returning to the previous target is meaningful while its change is in flight.
+        if (state.sources.none { it.id == id }) return
+        send(commandPacket(state.epoch, "selectSource", id, selectOnly = options.selectOnly))
+    }
+
+    internal fun playback(source: Source, action: String) {
+        val state = media ?: return
+        if (source.id != state.selected || source.mediaId != state.current?.mediaId) return
+        if (action == "play" && source.id == source.launcherId && snapshot?.selected != source.id) {
+            send(commandPacket(state.epoch, "selectSource", source.id, selectOnly = false))
+            return
+        }
+        send(commandPacket(state.epoch, action, source.id, source.mediaId))
+    }
+
+    internal fun seek(source: Source, position: Long) {
+        val state = media ?: return
+        val current = state.current ?: return
+        if (current.id != source.id || current.mediaId != source.mediaId ||
+            !current.canSeek || current.duration == null) return
+        send(commandPacket(state.epoch, "seek", current.id, current.mediaId,
+            position.coerceIn(0, current.duration)))
+    }
+
+    internal fun volume(epoch: String, value: Int) {
+        val state = media ?: return
+        volumeCommand(state, epoch, value)?.let(::send)
+    }
+
+    private fun send(msg: JSONObject) {
+        if (connection != Connection.Connected) return
+        if (!client.send(msg.toString())) loseConnection("电脑已断开，请检查网络")
+    }
+}

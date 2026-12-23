@@ -1,0 +1,18 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <OutputType>Exe</OutputType>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="../../windows/SoundLink/Protocol.cs" Link="Protocol.cs" />
+    <Compile Include="../../windows/SoundLink/Media/MediaEngine.cs" Link="MediaEngine.cs" />
+    <Compile Include="../../windows/SoundLink/Media/MediaFiles.cs" Link="MediaFiles.cs" />
+    <Compile Include="../../windows/SoundLink/Media/LocalPlayer.cs" Link="LocalPlayer.cs" />
+    <Compile Include="../../windows/SoundLink/Media/MediaControl.cs" Link="MediaControl.cs" />
+    <Compile Include="../../windows/SoundLink/Media/MediaState.cs" Link="MediaState.cs" />
+    <Compile Include="../../windows/SoundLink/Media/MediaDetails.cs" Link="MediaDetails.cs" />
+    <Compile Include="../../windows/SoundLink/Media/VolumeControl.cs" Link="VolumeControl.cs" />
+  </ItemGroup>
+</Project>
