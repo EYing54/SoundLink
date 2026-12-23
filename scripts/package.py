@@ -18,10 +18,17 @@ source_zip = dist / f'SoundLink-{version}-source.zip'
 exclude = {'.gradle', '.kotlin', 'build', 'bin', 'obj', '.idea', '.vs', '__pycache__', 'local.properties'}
 protected = {'.keystore', '.jks', '.pfx', '.p12', '.pem', '.key', '.dat', '.user', '.log', '.env'}
 
-for item in [app/'SoundLink.exe', app/'SoundLink.dll', app/'coreclr.dll', apk, root/'README.md',
+for item in [app/'SoundLink.exe', app/'SoundLink.dll', app/'coreclr.dll', apk, root/'README.md', root/'LICENSE',
              root/'docs'/'PROTOCOL.md', root/'docs'/'TESTS.md', root/'docs'/'QUICKSTART.md']:
     if not item.is_file():
         raise SystemExit(f'Missing build output or document: {item}')
+
+license_text = (root/'LICENSE').read_bytes()
+if not license_text.strip() or (app/'LICENSE').read_bytes() != license_text:
+    raise SystemExit('Windows LICENSE missing or outdated. Publish the desktop app again.')
+with ZipFile(apk) as z:
+    if z.read('assets/LICENSE') != license_text:
+        raise SystemExit('Android LICENSE outdated. Build the APK again.')
 
 def put(z, f, name):
     if (f.is_symlink() or f.suffix.lower() in protected | {'.dpapi', '.tmp'}
@@ -48,7 +55,7 @@ with ZipFile(desktop_zip, 'w', ZIP_DEFLATED, compresslevel=6) as z:
             break
 
 with ZipFile(source_zip, 'w', ZIP_DEFLATED, compresslevel=6) as z:
-    for name in ['.gitignore', '.gitattributes', 'README.md', 'android', 'windows', 'docs', 'scripts', 'tests']:
+    for name in ['.gitignore', '.gitattributes', 'README.md', 'LICENSE', 'android', 'windows', 'docs', 'scripts', 'tests']:
         entry = root / name
         for f in sorted(entry.rglob('*')) if entry.is_dir() else [entry]:
             relative = f.relative_to(root)
@@ -83,6 +90,9 @@ for f in (apk, installer, desktop_zip, source_zip):
             bad = z.testzip()
             if bad:
                 raise SystemExit(f'Unreadable archive member: {bad}')
+            license_path = {apk: 'assets/LICENSE', desktop_zip: windows+'/LICENSE', source_zip: 'SoundLink/LICENSE'}[f]
+            if z.read(license_path) != license_text:
+                raise SystemExit(f'License mismatch in {f}')
             if f == source_zip and 'SoundLink/android/gradle/wrapper/gradle-wrapper.jar' not in z.namelist():
                 raise SystemExit('Missing Gradle wrapper')
     checksums.append(f'{sha256(f.read_bytes()).hexdigest()}  {f.relative_to(dist).as_posix()}\n')

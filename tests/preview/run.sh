@@ -6,8 +6,9 @@ src="$root/android"
 output=${1:-"$src/build/preview"}
 mkdir -p "$output" "$src/build"
 export SOUNDLINK_PREVIEW_DIR="$(cd "$output" && pwd)"
-work=$(mktemp -d "$src/build/ui-test.XXXXXX")
+work=$(mktemp -d "$src/build/ui-test.XXXXXX")/android
 mkdir -p "$work/app/src/test/java/com/soundlink"
+cp "$root/LICENSE" "$work/../LICENSE"
 cp "$src/"{settings.gradle.kts,build.gradle.kts,gradle.properties} "$work/"
 cp "$src/app/build.gradle.kts" "$work/app/"
 cp -R "$src/app/src/main" "$work/app/src/"

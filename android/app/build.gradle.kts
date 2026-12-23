@@ -4,8 +4,15 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
+val licenseAssets = layout.buildDirectory.dir("generated/licenseAssets")
+val syncLicense by tasks.registering(Sync::class) {
+    from(rootProject.file("../LICENSE"))
+    into(licenseAssets)
+}
+
 android {
     namespace = "com.soundlink"
+    sourceSets.getByName("main").assets.srcDir(licenseAssets)
     compileSdk = 35
     defaultConfig {
         applicationId = "com.soundlink"
@@ -22,6 +29,7 @@ android {
     }
     packaging.resources.excludes += setOf("META-INF/versions/9/OSGI-INF/MANIFEST.MF", "META-INF/*.SF", "META-INF/*.RSA", "META-INF/*.DSA")
 }
+tasks.named("preBuild") { dependsOn(syncLicense) }
 kotlin { compilerOptions { jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17) } }
 
 dependencies {

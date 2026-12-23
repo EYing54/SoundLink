@@ -1,5 +1,7 @@
 # SoundLink
 
+[![License: AGPL v3](https://img.shields.io/badge/License-AGPL_v3-blue.svg)](LICENSE)
+
 用 Android 手机控制同一局域网内 Windows 电脑的播放和总音量。音频始终在电脑播放，手机无需登录云端账号。Windows 窗口只负责设备管理、连接与设置，后台通过系统媒体会话执行手机发来的指令。
 
 **0.4.0 测试版**　[安装与使用](docs/QUICKSTART.md) · [协议和安全边界](docs/PROTOCOL.md) · [验证及限制](docs/TESTS.md)
@@ -58,3 +60,7 @@ dotnet publish windows/SoundLink/SoundLink.csproj -c Release -r win-x64 --self-c
 ```
 
 Android APK 位于 `android/app/build/outputs/apk/debug/app-debug.apk`。Windows 下可在 Android 工程目录用 `.\gradlew.bat` 调用 Gradle。
+
+## 开源协议
+
+SoundLink 采用 [GNU Affero General Public License 第 3 版（AGPL v3）](LICENSE)。第三方依赖保留各自的许可证和版权声明。
