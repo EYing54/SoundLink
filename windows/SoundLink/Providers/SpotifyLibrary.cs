@@ -22,7 +22,7 @@ internal sealed partial class SpotifyLibrary : IPlaybackLibrary
         public required DateTimeOffset Expiry { get; init; }
     }
 
-    private readonly ILibraryStore _store;
+    private readonly StoredAuthorization _store;
     private readonly HttpClient _http;
     private readonly bool _ownsClient;
     private readonly Action<Uri> _open;
@@ -38,7 +38,7 @@ internal sealed partial class SpotifyLibrary : IPlaybackLibrary
 
     internal SpotifyLibrary(ILibraryStore store, HttpClient? http, Action<Uri> open)
     {
-        _store = store;
+        _store = new(store, Key);
         _open = open;
         _ownsClient = http == null;
         _http = http ?? new HttpClient(new HttpClientHandler { AllowAutoRedirect = false, UseCookies = false })
@@ -47,7 +47,7 @@ internal sealed partial class SpotifyLibrary : IPlaybackLibrary
         };
         try
         {
-            if (_store.Read(Key) is { } json && JsonSerializer.Deserialize<Credentials>(json) is { } data &&
+            if (_store.Load() is { } json && JsonSerializer.Deserialize<Credentials>(json) is { } data &&
                 ClientIdValid(data.ClientId) && TokenValid(data.Access) && TokenValid(data.Refresh)) _saved = data;
         }
         catch (Exception) { /* An unreadable store requires a new authorization. */ }
@@ -58,6 +58,8 @@ internal sealed partial class SpotifyLibrary : IPlaybackLibrary
         value?.Length is > 0 and <= 16_384 && value.All(c => c is >= '!' and <= '~');
 
     public bool Connected { get { lock (_gate) return _saved != null; } }
+    public CancellationToken Authorization { get { lock (_gate) return _account.Token; } }
+    internal RemovalState Removal { get { lock (_gate) return _store.Removal; } }
     public string? ClientId { get { lock (_gate) return _saved?.ClientId; } }
 
     public Task ConnectAsync(string clientId, CancellationToken ct) =>
@@ -87,15 +89,15 @@ internal sealed partial class SpotifyLibrary : IPlaybackLibrary
                 last = _account;
                 _account = new();
                 _saved = data;
-                if (data == null) Write(null);
+                if (data == null) _store.Remove();
             }
         }
         finally { last?.Cancel(); }
     }
 
-    private void Write(Credentials? data)
+    private void Write(Credentials data)
     {
-        try { _store.Write(Key, data == null ? null : JsonSerializer.Serialize(data)); }
+        try { _store.Save(JsonSerializer.Serialize(data)); }
         catch (Exception) { throw new LibraryException("FAILED", "无法更新受保护的 Spotify 授权记录。"); }
     }
 

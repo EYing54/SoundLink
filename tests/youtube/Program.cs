@@ -18,6 +18,7 @@ var tests = new (string Name, Func<Task> Test)[]
     ("Disconnect cancels in-flight reads and invalidates callbacks", Revocation),
     ("Reconnecting invalidates handles from the previous account", Reconnect),
     ("External authorization loss deletes stale credentials", RejectedToken),
+    ("An undeletable plugin grant stays disabled across restarts and can be cleared", RemovalRetry),
     ("Network failures and redirects do not disclose response text", Errors),
     ("Cancel while the consent dialog is open", CancelAuth),
     ("Loopback connection and listener must belong to the same PID", Loopback)
@@ -215,6 +216,29 @@ static async Task RejectedToken()
     Equal(null, f.Store.Saved);
 }
 
+static async Task RemovalRetry()
+{
+    using var f = new Fixture();
+    await f.Connect();
+    var old = f.Library.Authorization;
+    f.Store.ReadOnly = true;
+    f.Server.Error = HttpStatusCode.Unauthorized;
+    await Throws("AUTH_REQUIRED", () => f.Library.QueueAsync(default));
+    Equal(false, f.Library.Connected);
+    Equal(true, old.IsCancellationRequested);
+    Equal(RemovalState.Pending, f.Library.Removal);
+    using var restarted = new YouTubeLibrary(f.Store, f.Http);
+    Equal(false, restarted.Connected);
+    Equal(RemovalState.Pending, restarted.Removal);
+    f.Store.ReadOnly = false;
+    restarted.Disconnect();
+    Equal(null, f.Store.Saved);
+    Equal(RemovalState.None, restarted.Removal);
+    f.Server.Error = null;
+    await restarted.ConnectAsync(26539, default);
+    Equal(true, restarted.Connected);
+}
+
 static async Task Errors()
 {
     using var f = new Fixture();
@@ -284,8 +308,16 @@ sealed class Fixture : IDisposable
 sealed class MemoryStore : ILibraryStore
 {
     public string? Saved;
+    public bool ReadOnly, Marked;
+    public bool HasRemovalMarker(string name) => Marked;
+    public void SetRemovalMarker(string name, bool pending) => Marked = pending;
     public string? Read(string name) => name == "youtube" ? Saved : throw new Exception();
-    public void Write(string name, string? value) { if (name != "youtube") throw new Exception(); Saved = value; }
+    public void Write(string name, string? value)
+    {
+        if (name != "youtube") throw new Exception();
+        if (ReadOnly) throw new UnauthorizedAccessException();
+        Saved = value;
+    }
 }
 
 sealed class FakeServer : HttpMessageHandler

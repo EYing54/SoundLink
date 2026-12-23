@@ -20,7 +20,7 @@ internal sealed class WindowsPlayer : IPlayer, IDisposable
     private CancellationTokenSource? _metadataRead;
     private string _app;
     private readonly string _appId;
-    private string? _rejectedSeek;
+    private readonly BrowserSeekCooldown _seekCooldown = new();
     private readonly MediaDetails _details = new();
     private readonly TimelineClock _clock = new();
     private string _playback = "stopped";
@@ -142,17 +142,15 @@ internal sealed class WindowsPlayer : IPlayer, IDisposable
         return value.Length > 512 ? value[..512] : value;
     }
 
-    private MediaTimeline? Timeline(double rate, bool boundsOnly = false)
+    private TimelineSample? Sample()
     {
         try
         {
             var t = Native.GetTimelineProperties();
             if (t == null) return null;
-            var sample = new TimelineSample((long)t.StartTime.TotalMilliseconds, (long)t.EndTime.TotalMilliseconds,
+            return new TimelineSample((long)t.StartTime.TotalMilliseconds, (long)t.EndTime.TotalMilliseconds,
                 (long)t.Position.TotalMilliseconds, (long)t.MinSeekTime.TotalMilliseconds,
                 (long)t.MaxSeekTime.TotalMilliseconds, t.LastUpdatedTime);
-            return boundsOnly ? sample.Bounds : _clock.Read(sample, _playback == "playing", rate,
-                Environment.TickCount64, DateTimeOffset.UtcNow);
         }
         catch (Exception) { return null; }
     }
@@ -180,7 +178,8 @@ internal sealed class WindowsPlayer : IPlayer, IDisposable
             };
             double rate = info.PlaybackRate ?? 1;
             if (!double.IsFinite(rate)) rate = 1;
-            var timeline = Timeline(rate);
+            var timeline = Sample() is { } sample ? _clock.Read(sample, _playback == "playing", rate,
+                Environment.TickCount64, DateTimeOffset.UtcNow) : null;
             var controls = info.Controls;
             bool toggle = controls.IsPlayPauseToggleEnabled;
             return basic with
@@ -190,7 +189,7 @@ internal sealed class WindowsPlayer : IPlayer, IDisposable
                 CanPlay = controls.IsPlayEnabled || toggle, CanPause = controls.IsPauseEnabled || toggle,
                 CanPrevious = controls.IsPreviousEnabled, CanNext = controls.IsNextEnabled,
                 CanSeek = mediaId != null && timeline?.CanRequestSeek(controls.IsPlaybackPositionEnabled,
-                    Browser, _rejectedSeek == mediaId) == true
+                    Browser, _seekCooldown.Blocked(mediaId, Environment.TickCount64)) == true
             };
         }
         catch (Exception) { return basic; }
@@ -216,8 +215,9 @@ internal sealed class WindowsPlayer : IPlayer, IDisposable
         if (_disposed) return false;
         var info = Native.GetPlaybackInfo();
         var controls = info.Controls;
-        var timeline = action == "seek" ? Timeline(0, boundsOnly: true) : null;
-        string? media = _details.MediaId;
+        if (action == "seek")
+            return value is { } target && await SeekAsync(target, controls.IsPlaybackPositionEnabled,
+                info.PlaybackStatus == Status.Playing ? info.PlaybackRate ?? 1 : 0, ct);
         ct.ThrowIfCancellationRequested();
         var request = action switch
         {
@@ -229,32 +229,38 @@ internal sealed class WindowsPlayer : IPlayer, IDisposable
                 => Native.TryTogglePlayPauseAsync(),
             "next" when controls.IsNextEnabled => Native.TrySkipNextAsync(),
             "previous" when controls.IsPreviousEnabled => Native.TrySkipPreviousAsync(),
-            "seek" when media != null && timeline is { } range && value.HasValue &&
-                range.CanRequestSeek(controls.IsPlaybackPositionEnabled, Browser, _rejectedSeek == media)
-                => Native.TryChangePlaybackPositionAsync(range.SeekTicks(value.Value)),
             _ => null
         };
-        bool ok;
-        try { ok = request != null && await request.AsTask(ct).WaitAsync(ct); }
-        catch (Exception ex) when (ex is not OperationCanceledException && action == "seek" && Browser &&
-                                   !controls.IsPlaybackPositionEnabled)
-        {
-            _rejectedSeek = media;
-            return false;
-        }
-        if (action != "seek" || controls.IsPlaybackPositionEnabled || !Browser ||
-            timeline is not { } bounds || value is not { } position) return ok;
+        return request != null && await request.AsTask(ct).WaitAsync(ct);
+    }
 
-        // A dispatched message need not have a listener on this page.
-        // Avoid showing a successful seek solely because Windows accepted it.
-        long expected = Math.Clamp(position, bounds.MinMs, bounds.MaxMs);
-        for (int i = 0; ok && i < 10 && !_disposed && media == _details.MediaId; i++)
+    private async Task<bool> SeekAsync(int target, bool advertised, double rate, CancellationToken ct)
+    {
+        if (_details.MediaId is not { } media || Sample() is not { } before || before.Bounds is not { } range ||
+            !range.CanRequestSeek(advertised, Browser, _seekCooldown.Blocked(media, Environment.TickCount64)))
+            return false;
+        ct.ThrowIfCancellationRequested();
+        long ticks = range.SeekTicks(target);
+        if (advertised) return await Native.TryChangePlaybackPositionAsync(ticks).AsTask(ct).WaitAsync(ct);
+
+        long started = Environment.TickCount64;
+        var sent = DateTimeOffset.UtcNow;
+        if (!double.IsFinite(rate)) rate = 1;
+        if (_clock.Read(before, rate != 0, rate, started, sent) is not { } shown) return false;
+        var attempt = new BrowserSeekAttempt(before, shown.PositionMs,
+            Math.Clamp((long)target, range.MinMs, range.MaxMs), rate, sent);
+        bool ok;
+        try { ok = await Native.TryChangePlaybackPositionAsync(ticks).AsTask(ct).WaitAsync(ct); }
+        catch (Exception ex) when (ex is not OperationCanceledException) { ok = false; }
+
+        for (int i = 0; ok && i < 15; i++)
         {
             await Task.Delay(100, ct);
-            if (!_disposed && Read().PositionMs is { } reported && Math.Abs(reported - expected) <= 1600)
+            if (_disposed || media != _details.MediaId) return false;
+            if (Sample() is { } reported && attempt.Confirmed(reported, Environment.TickCount64 - started))
                 return true;
         }
-        _rejectedSeek = media;
+        if (!_disposed && media == _details.MediaId) _seekCooldown.Reject(media, Environment.TickCount64);
         return false;
     }
 

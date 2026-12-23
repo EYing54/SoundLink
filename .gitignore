@@ -23,5 +23,6 @@ client_secret*.json
 credentials.json
 tokens.json
 *.dpapi
+*.dpapi.revoked
 __pycache__/
 /dist/

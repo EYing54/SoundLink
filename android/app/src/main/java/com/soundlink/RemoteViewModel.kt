@@ -69,8 +69,17 @@ class RemoteViewModel internal constructor(application: Application, private val
         private set
     internal var media by mutableStateOf<MediaState?>(null)
         private set
+    private data class Selection(
+        val requestId: String, val target: String, val refresh: Boolean, val confirmedSeq: Long? = null
+    )
+    private var selection by mutableStateOf<Selection?>(null)
+    private var selectionTimer: Job? = null
+    private val supersededSelections = linkedSetOf<String>()
+    internal val pendingSourceId: String? get() = selection?.takeUnless { it.refresh }?.target
+    internal val switchPending: Boolean get() = pendingSourceId != null
+    internal val refreshingLocal: Boolean get() = selection?.refresh == true
     internal val library = LibraryBrowser(viewModelScope, {
-        media.takeIf { visible && connection == Connection.Connected }
+        media.takeIf { visible && connection == Connection.Connected && selection == null }
     }, ::send)
     internal var artwork by mutableStateOf<ImageBitmap?>(null)
         private set
@@ -273,11 +282,13 @@ class RemoteViewModel internal constructor(application: Application, private val
 
     internal fun forget(device: PcDevice) {
         forgetNotice = null
-        val target = nearby.firstOrNull { it.id == device.id } ?: device
+        // disconnect() may restart discovery and clear nearby. Save the verified route first.
+        val target = pc?.takeIf { connection == Connection.Connected && it.id == device.id } ?: device
+        val routes = nearby.filter { it.id == device.id }
         if (pc?.id == device.id || resumeDevice?.id == device.id) disconnect()
         if (needsPairing == device.id) needsPairing = null
         settings.edit { remove("pins.${device.id}") }
-        client.forget(target) { confirmed ->
+        client.forget(target, routes) { confirmed ->
             val feedback = if (confirmed) "两端已取消配对" else "手机已取消配对。电脑未确认，可在电脑端移除旧记录"
             if (panel == Panel.Devices) forgetNotice = feedback else notices.trySend(feedback)
         }
@@ -370,6 +381,8 @@ class RemoteViewModel internal constructor(application: Application, private val
 
     private fun clearSession(keepRound: Boolean = false) {
         stopPinTimer()
+        clearSelection()
+        supersededSelections.clear()
         library.close()
         if (!keepRound) round = null
         retryJob?.cancel()
@@ -429,8 +442,16 @@ class RemoteViewModel internal constructor(application: Application, private val
                 "state" -> acceptState(parseState(input))
                 "art" -> acceptArtwork(input.optString("artId"), input.opt("data") as? String)
                 "library" -> library.receive(input)
-                "result" -> if (!library.receive(input) && input.optString("status") != "ok") {
-                    notices.trySend(errorText(input.optString("code")))
+                "result" -> if (!library.receive(input)) {
+                    if (supersededSelections.remove(input.optString("id"))) return
+                    val pending = selection
+                    if (pending != null && input.optString("id") == pending.requestId) {
+                        // A result can arrive before the corresponding state, or vice versa.
+                        // Even an unsuccessful auto-play can have changed the selected source.
+                        selection = pending.copy(confirmedSeq = input.optLong("seq", -1L))
+                        finishSelection()
+                    }
+                    if (input.optString("status") != "ok") notices.trySend(errorText(input.optString("code")))
                 }
             }
         } catch (_: Exception) {
@@ -450,6 +471,7 @@ class RemoteViewModel internal constructor(application: Application, private val
         }
         snapshot = next
         media = next.withPins(pinned)
+        finishSelection()
         val id = next.current?.artId
         if (id != requestedArt) {
             decodeJob?.cancel()
@@ -478,13 +500,14 @@ class RemoteViewModel internal constructor(application: Application, private val
         pinned = if (enabled) pinned + id else pinned - id
         settings.edit { putStringSet("pins.${device.id}", pinned) }
         media = raw.withPins(pinned)
-        if (enabled && id == "launch:local" && raw.selected == null) {
+        if (enabled && id == "launch:local" && raw.selected == null && selection == null) {
             // Load the only available queue before the first press on Play.
-            send(commandPacket(raw.epoch, "selectSource", id, selectOnly = true))
+            select(raw, id, selectOnly = true)
         }
     }
 
     internal fun playQueue(source: Source, item: QueueItem) {
+        if (selection != null) return
         val state = media ?: return
         if (state.selected == source.id && state.current?.queue?.any { it.id == item.id } == true) {
             send(commandPacket(state.epoch, "playQueue", source.id, item.id))
@@ -494,21 +517,62 @@ class RemoteViewModel internal constructor(application: Application, private val
     internal fun changeSource(id: String) {
         val state = media ?: return
         // Returning to the previous target is meaningful while its change is in flight.
-        if (state.sources.none { it.id == id }) return
-        send(commandPacket(state.epoch, "selectSource", id, selectOnly = options.selectOnly))
+        if (pendingSourceId == id || state.sources.none { it.id == id }) return
+        select(state, id, selectOnly = options.selectOnly)
+    }
+
+    internal fun refreshLocal() {
+        val state = media ?: return
+        if (selection != null || state.current?.id != "launch:local") return
+        select(state, "launch:local", selectOnly = true, refresh = true)
+    }
+
+    private fun select(state: MediaState, id: String, selectOnly: Boolean, refresh: Boolean = false) {
+        if (connection != Connection.Connected) return
+        val command = commandPacket(state.epoch, "selectSource", id, selectOnly = selectOnly)
+        val pending = Selection(command.getString("id"), id, refresh)
+        clearSelection()
+        selection = pending
+        library.close()
+        selectionTimer = viewModelScope.launch {
+            delay(8_000L)
+            if (selection?.requestId == pending.requestId) {
+                clearSelection()
+                notices.trySend("音源响应超时，请检查当前音源后重试")
+            }
+        }
+        send(command)
+    }
+
+    private fun finishSelection() {
+        val seq = selection?.confirmedSeq ?: return
+        if ((snapshot?.seq ?: return) >= seq) clearSelection()
+    }
+
+    private fun clearSelection() {
+        // An error for an abandoned or timed-out intent must not look like rejection of the new one.
+        selection?.takeIf { it.confirmedSeq == null }?.let {
+            if (supersededSelections.size >= 32) supersededSelections.remove(supersededSelections.first())
+            supersededSelections.add(it.requestId)
+        }
+        selectionTimer?.cancel()
+        selectionTimer = null
+        selection = null
     }
 
     internal fun playback(source: Source, action: String) {
+        if (selection != null) return
         val state = media ?: return
         if (source.id != state.selected || source.mediaId != state.current?.mediaId) return
         if (action == "play" && source.id == source.launcherId && snapshot?.selected != source.id) {
-            send(commandPacket(state.epoch, "selectSource", source.id, selectOnly = false))
+            select(state, source.id, selectOnly = false)
             return
         }
         send(commandPacket(state.epoch, action, source.id, source.mediaId))
     }
 
     internal fun seek(source: Source, position: Long) {
+        if (selection != null) return
         val state = media ?: return
         val current = state.current ?: return
         if (current.id != source.id || current.mediaId != source.mediaId ||

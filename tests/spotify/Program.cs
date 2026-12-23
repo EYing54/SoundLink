@@ -290,15 +290,42 @@ using (var reload = new SpotifyLibrary(store, http))
     await Error("AUTH_REQUIRED", () => waiting);
     Check("disconnect cancels active and queued work", web.Complete && !reload.Connected && store.Value == null);
 }
+store.Value = seed;
+store.FailDelete = true;
+using (var locked = new SpotifyLibrary(store, http))
+{
+    var account = locked.Authorization;
+    locked.Disconnect();
+    Check("failed deletion immediately revokes authorization and leaves a marker",
+        account.IsCancellationRequested && !locked.Connected && locked.Removal == RemovalState.Pending &&
+        store.Marked && store.Value == seed);
+}
+using (var restarted = new SpotifyLibrary(store, http))
+{
+    Check("restart ignores a marked grant", !restarted.Connected && restarted.Removal == RemovalState.Pending);
+    await Error("AUTH_REQUIRED", () => restarted.QueueAsync(ct));
+    store.FailDelete = false;
+    restarted.Disconnect();
+    Check("retry deletes grant before marker", store.Value == null && !store.Marked &&
+        restarted.Removal == RemovalState.None);
+}
 Console.WriteLine($"Passed {checks} Spotify checks (synthetic data and real loopback callback).");
 
 sealed class MemoryStore : ILibraryStore
 {
     internal string? Value;
+    internal bool FailDelete, Marked;
+    public bool HasRemovalMarker(string name) => Marked;
+    public void SetRemovalMarker(string name, bool pending)
+    {
+        if (!pending && Value != null) throw new Exception("Marker removed before grant");
+        Marked = pending;
+    }
     public string? Read(string name) => name == "spotify" ? Value : throw new InvalidOperationException();
     public void Write(string name, string? value)
     {
         if (name != "spotify") throw new InvalidOperationException();
+        if (value == null && FailDelete) throw new IOException("file locked");
         Value = value;
     }
 }

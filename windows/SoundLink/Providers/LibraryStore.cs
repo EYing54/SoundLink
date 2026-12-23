@@ -5,13 +5,34 @@ using System.Text;
 
 namespace SoundLink.Providers;
 
-internal sealed class LibraryStore : ILibraryStore
+internal sealed class LibraryStore(string directory) : ILibraryStore
 {
-    private static string Location(string name)
+    internal LibraryStore() : this(Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "SoundLink")) { }
+
+    private string Location(string name)
     {
         if (name is not ("youtube" or "spotify" or "google")) throw new ArgumentException(nameof(name));
-        return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-            "SoundLink", name + ".dpapi");
+        return Path.Combine(directory, name + ".dpapi");
+    }
+
+    public bool HasRemovalMarker(string name)
+    {
+        // File.Exists also returns false if the marker cannot be inspected.
+        // Only a confirmed missing file allows loading an older credential.
+        try { _ = File.GetAttributes(Location(name) + ".revoked"); return true; }
+        catch (FileNotFoundException) { return false; }
+        catch (DirectoryNotFoundException) { return false; }
+    }
+
+    public void SetRemovalMarker(string name, bool pending)
+    {
+        string path = Location(name) + ".revoked";
+        if (!pending) { File.Delete(path); return; }
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        using var marker = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.Read);
+        marker.WriteByte(1);
+        marker.Flush(flushToDisk: true);
     }
 
     public string? Read(string name)

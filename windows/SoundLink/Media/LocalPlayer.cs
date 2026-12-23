@@ -33,12 +33,11 @@ internal sealed class LocalPlayer(Action changed, string directory, string resum
     private ILocalAudio? _player;
     private CancellationTokenSource? _art;
     public Artwork? Image { get; private set; }
-    private Track? Track => _tracks.Length == 0 ? null : _tracks[_index];
+    private Track? Track { get; set; }
     private long Position => _ready && _player != null ? _player.PositionMs : _resumeMs;
 
     public async Task<string> PrepareAsync(CancellationToken ct)
     {
-        if (_playing) return "ok";
         var tracks = await Task.Run(() => MediaFiles.Scan(directory, ct), ct).WaitAsync(ct);
         ct.ThrowIfCancellationRequested();
         if (_disposed) return "unavailable";
@@ -60,13 +59,20 @@ internal sealed class LocalPlayer(Action changed, string directory, string resum
         }
         _tracks = tracks;
         int found = Array.FindIndex(tracks, t => t.Id == wanted);
-        _index = Math.Max(0, found);
-        if (Track?.Id != previous)
+        // An explicit selectOnly can rescan while audio is running. Keep the
+        // decoder and media ID, even if this file was removed from the folder.
+        // In that case no row is current and next starts the refreshed queue.
+        if (_playing || (found >= 0 && previous != null))
         {
-            CloseMedia();
-            SetTrack(_index, found >= 0 ? position : 0);
+            _index = found;
+            UpdateQueue();
+            return "ok";
         }
-        else UpdateQueue();
+        if (previous != null || tracks.Length > 0)
+        {
+            CloseMedia(replacing: true);
+            SetTrack(Math.Max(0, found), found >= 0 ? position : 0);
+        }
         return tracks.Length == 0 ? "localEmpty" : "ok";
     }
 
@@ -76,6 +82,7 @@ internal sealed class LocalPlayer(Action changed, string directory, string resum
     private void SetTrack(int index, long resume)
     {
         _index = index;
+        Track = _tracks.Length == 0 ? null : _tracks[index];
         _resumeMs = resume;
         _mediaId = Track == null ? null : Guid.NewGuid().ToString("N");
         _art?.Cancel();
@@ -148,7 +155,7 @@ internal sealed class LocalPlayer(Action changed, string directory, string resum
         ct.ThrowIfCancellationRequested();
         if (_disposed || index < 0 || index >= _tracks.Length || !MediaFiles.Available(_tracks[index]))
             return false;
-        CloseMedia();
+        CloseMedia(replacing: true);
         if (_index != index) SetTrack(index, resume);
         var player = _player = createAudio();
         player.Failed += () =>
@@ -198,20 +205,21 @@ internal sealed class LocalPlayer(Action changed, string directory, string resum
     {
         try
         {
-            if (Track == null || !Path.IsPathFullyQualified(resumePath)) return;
+            if (Track == null || _index < 0 || !Path.IsPathFullyQualified(resumePath)) return;
             Directory.CreateDirectory(Path.GetDirectoryName(resumePath)!);
             File.WriteAllText(resumePath, $"{Track.Id} {Position}");
         }
         catch (Exception) { /* Read-only profiles can still play audio. */ }
     }
 
-    private void CloseMedia()
+    private void CloseMedia(bool replacing = false)
     {
         var old = _player;
         _player = null;
         _ready = _playing = false;
         _durationMs = 0;
         old?.Dispose();
+        if (_index < 0 && !replacing && !_disposed) SetTrack(0, 0);
     }
 
     public void Dispose()

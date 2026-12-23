@@ -50,7 +50,10 @@ internal sealed class MediaControl(IReadOnlyDictionary<string, IPlayer> players)
         IPlayer? system = current != null ? players.GetValueOrDefault(current) : null;
         Selected = (system?.Read().Playback == "playing" ? system :
             players.Values.FirstOrDefault(p => p.Read().Playback == "playing") ??
-            system ?? players.Values.FirstOrDefault(p => p is not ILaunchTarget))?.Read().Id;
+            system ?? players.Values.FirstOrDefault(p => p is not ILaunchTarget) ??
+            // A prepared queue is a usable source even when paused. Never
+            // implicitly select an unprepared launcher or open an application.
+            players.Values.FirstOrDefault(p => p is IQueuePlayer && p.Read().MediaId != null))?.Read().Id;
     }
 
     private IPlayer? LaunchedSession(string launcher) =>
@@ -81,7 +84,7 @@ internal sealed class MediaControl(IReadOnlyDictionary<string, IPlayer> players)
             if (!Exists(target, player)) return "sourceGone";
             if (Superseded(intent)) return "staleSelection";
             if (player is ILaunchTarget launcher && (selecting || action == "play") &&
-                (player is not IQueuePlayer || player.Read().Queue.Count == 0 || selecting))
+                (player is not IQueuePlayer || player.Read().MediaId == null || selecting))
             {
                 if (!selecting && Selected != target && Selected != null) return "staleSelection";
                 var live = LaunchedSession(target);

@@ -38,6 +38,7 @@ await using (var second = new LinkServer(new LinkIdentity(LinkIdentity.CreateCer
 Console.WriteLine(server.Fingerprint);
 using var held = new ClientWebSocket();
 using var library = new LibraryProbe();
+LibraryProbe.PendingList? pendingList = null;
 DelayedMedia? delayed = null;
 while (Console.ReadLine() is { } command)
 {
@@ -113,7 +114,33 @@ while (Console.ReadLine() is { } command)
             Console.WriteLine("ok");
             break;
         case "library":
-            server.OnMessage = library.Protocol.HandleAsync;
+            server.OnMessage = library.HandleAsync;
+            Console.WriteLine("ok");
+            break;
+        case "slow-list":
+            pendingList = library.HoldList();
+            Console.WriteLine("ok");
+            break;
+        case "list-started":
+            await pendingList!.Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            Console.WriteLine("ok");
+            break;
+        case "release-list":
+            pendingList!.Release.SetResult();
+            Console.WriteLine(await pendingList.Finished.Task.WaitAsync(TimeSpan.FromSeconds(5))
+                ? "cancelled" : "released");
+            break;
+        case "list-cancelled":
+            Console.WriteLine(await pendingList!.Finished.Task.WaitAsync(TimeSpan.FromSeconds(5))
+                ? "cancelled" : "released");
+            break;
+        case "block-reads":
+            // Simulate a provider that never finishes or supersedes a read.
+            server.OnMessage = async (json, ct) =>
+            {
+                if (Protocol.GetLibraryRead(json) != null) await Task.Delay(Timeout.Infinite, ct);
+                return await library.HandleAsync(json, ct);
+            };
             Console.WriteLine("ok");
             break;
         case "plays":

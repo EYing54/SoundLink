@@ -113,6 +113,12 @@ open class Preview {
         vm.fixture("artwork", checkNotNull(decodeArtwork(cover)))
         capture("player")
         val root = act.window.decorView.rootView
+        val density = act.resources.displayMetrics.density
+        // The grip is 47 dp from the bottom of the safe player viewport.
+        val insets = androidx.core.view.ViewCompat.getRootWindowInsets(root)
+            ?.getInsets(androidx.core.view.WindowInsetsCompat.Type.systemBars())
+        val bottom = root.height - (insets?.bottom ?: 0)
+        val top = bottom - (bottom - (insets?.top ?: 0)) * .57f
         fun swipe(from: Float, to: Float) {
             val start = SystemClock.uptimeMillis()
             fun touch(action: Int, position: Float) {
@@ -127,9 +133,34 @@ open class Preview {
             for (i in 1..12) touch(MotionEvent.ACTION_MOVE, from + (to - from) * i / 12f)
             touch(MotionEvent.ACTION_UP, to)
         }
-        swipe(.949f, .34f)
+        swipe((bottom - 47f * density) / root.height, .30f)
         capture("playlist")
-        swipe(.46f, .94f)
+        swipe((top + 12f * density) / root.height, .94f)
+        settle()
+        val paused = state.copy(seq = state.seq + 1, sources = state.sources.map {
+            if (it.id == "s2") it.copy(playing = false, canPlay = true, title = "漫长的告别 · 月光下最后一趟列车开往海边的那天") else it
+        })
+        accept.invoke(vm, paused)
+        capture("paused")
+        fun tapDevices() {
+            val start = SystemClock.uptimeMillis()
+            for (action in listOf(MotionEvent.ACTION_DOWN, MotionEvent.ACTION_UP)) {
+                val event = MotionEvent.obtain(start, SystemClock.uptimeMillis(), action,
+                    76f * density, (insets?.top ?: 0) + 23f * density, 0)
+                event.source = InputDevice.SOURCE_TOUCHSCREEN
+                act.dispatchTouchEvent(event)
+                event.recycle()
+                shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(24))
+            }
+        }
+        tapDevices()
+        check(vm.panel == Panel.Devices)
+        vm.fixture("saved", listOf(pc))
+        vm.fixture("nearby", listOf(pc))
+        vm.fixture("discoveryError", null)
+        capture("connected-devices")
+        tapDevices()
+        check(vm.panel == null)
         settle()
         vm.update(vm.options.copy(palette = Palette.Green, appearance = Appearance.Dark))
         capture("night")

@@ -13,11 +13,18 @@ namespace SoundLink.Providers;
 internal sealed class LibraryRouter(Func<MediaState> snapshot, IPlaybackLibrary spotify,
     IPlaybackLibrary youtube, GooglePlaylists? google = null) : IDisposable
 {
-    private sealed record Ticket(string Target, CancellationToken Session, long Expiry,
+    // Google owns playlist browsing. Playing one of its songs additionally
+    // requires the same local plugin that was connected when we issued the row.
+    private readonly record struct Access(CancellationToken Account, CancellationToken Plugin = default)
+    {
+        internal bool Revoked => Account.IsCancellationRequested || Plugin.IsCancellationRequested;
+    }
+    private sealed record Ticket(string Target, CancellationToken Session, long Expiry, Access Access,
         LibraryRow? Row, Func<CancellationToken, Task<LibraryPage>>? More);
     private readonly Dictionary<string, Ticket> _tickets = new();
     private readonly Queue<string> _ticketOrder = new();
-    private readonly Dictionary<(CancellationToken Session, string Id), string> _plays = new();
+    private readonly Dictionary<(CancellationToken Session, string Id), (string Key, Access Access)> _plays = new();
+    private readonly Dictionary<CancellationToken, CancellationTokenSource> _reads = new();
     private readonly Queue<(CancellationToken Session, string Id)> _playOrder = new();
     private readonly Queue<long> _calls = new();
     private CancellationTokenSource _selection = new();
@@ -92,16 +99,27 @@ internal sealed class LibraryRouter(Func<MediaState> snapshot, IPlaybackLibrary 
             _ => null
         };
         if (provider == null) return Error("STALE_STATE");
-        if (action == "play" && _plays.TryGetValue((session, id), out var prior))
-            return prior == key ? Success() : Error("INVALID_ARGUMENT");
-
         long now = Environment.TickCount64;
         while (_calls.TryPeek(out var first) && now - first >= 60_000) _calls.Dequeue();
         if (_calls.Count >= 90) return Error("RATE_LIMIT");
         _calls.Enqueue(now);
-        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(session, _selection.Token);
+        if (action == "play" && _plays.TryGetValue((session, id), out var prior))
+            return Replay(prior);
+
+        var ticket = key == null ? null : _tickets.GetValueOrDefault(key);
+        if (key != null && (ticket == null || ticket.Session != session || ticket.Target != target ||
+            ticket.Expiry <= now || ticket.Access.Revoked)) return Error("STALE_MEDIA");
+        var access = ticket?.Access ?? new Access(action == "playlists" && provider == youtube && google != null
+            ? google.Authorization : provider.Authorization);
+        var selection = _selection.Token;
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(session, selection,
+            access.Account, access.Plugin);
         timeout.CancelAfter(TimeSpan.FromSeconds(10));
         var ct = timeout.Token;
+        // The socket token identifies the phone. A newer operation may supersede
+        // that phone's read without revoking its handles or cancelling a play.
+        if (_reads.Remove(session, out var previous)) previous.Cancel();
+        if (action != "play") _reads[session] = timeout;
         bool acquired = false;
         try
         {
@@ -110,22 +128,21 @@ internal sealed class LibraryRouter(Func<MediaState> snapshot, IPlaybackLibrary 
             ct.ThrowIfCancellationRequested();
             if (Resolve(snapshot(), target) != providerId) return Error("STALE_STATE");
             var time = Environment.TickCount64;
-            foreach (var old in _tickets.Where(p => p.Value.Expiry <= time || p.Value.Session.IsCancellationRequested)
+            foreach (var old in _tickets.Where(p => p.Value.Expiry <= time || p.Value.Session.IsCancellationRequested ||
+                         p.Value.Access.Revoked)
                          .Select(p => p.Key).ToArray()) _tickets.Remove(old);
-            var ticket = key == null ? null : _tickets.GetValueOrDefault(key);
-            if (key != null && (ticket == null || ticket.Session != session || ticket.Target != target))
-                return Error("STALE_MEDIA");
+            if (key != null && !_tickets.ContainsKey(key)) return Error("STALE_MEDIA");
 
             if (action == "play")
             {
                 if (_plays.TryGetValue((session, id), out var completed))
-                    return completed == key ? Success() : Error("INVALID_ARGUMENT");
+                    return Replay(completed);
                 if (ticket?.Row?.Play is not { } play) return Error("UNSUPPORTED");
                 await play(ct);
                 ct.ThrowIfCancellationRequested();
                 if (_playOrder.Count >= 512) _plays.Remove(_playOrder.Dequeue());
                 _playOrder.Enqueue((session, id));
-                _plays[(session, id)] = key!;
+                _plays[(session, id)] = (key!, access);
                 return Success();
             }
 
@@ -146,7 +163,9 @@ internal sealed class LibraryRouter(Func<MediaState> snapshot, IPlaybackLibrary 
                 if (_ticketOrder.Count >= 4096) _tickets.Remove(_ticketOrder.Dequeue());
                 string token = Guid.NewGuid().ToString("N");
                 _ticketOrder.Enqueue(token);
-                _tickets[token] = new Ticket(target, session, Environment.TickCount64 + 900_000, row, next);
+                var rights = provider == youtube && row?.Play != null
+                    ? access with { Plugin = youtube.Authorization } : access;
+                _tickets[token] = new Ticket(target, session, Environment.TickCount64 + 900_000, rights, row, next);
                 return token;
             }
             var items = result.Items.Select(row => new
@@ -161,11 +180,25 @@ internal sealed class LibraryRouter(Func<MediaState> snapshot, IPlaybackLibrary 
             });
         }
         catch (OperationCanceledException) when (session.IsCancellationRequested) { throw; }
-        catch (OperationCanceledException) { return Error(_disposed || Resolve(snapshot(), target) != providerId ? "STALE_STATE" : "TIMEOUT"); }
+        catch (OperationCanceledException)
+        {
+            if (_disposed || selection.IsCancellationRequested || Resolve(snapshot(), target) != providerId)
+                return Error("STALE_STATE");
+            if (access.Revoked) return Error("AUTH_REQUIRED");
+            return Error(action != "play" && _reads.GetValueOrDefault(session) != timeout ? "STALE_STATE" : "TIMEOUT");
+        }
         catch (LibraryException e) { return Error(e.Code, Clip(e.Hint, 512)); }
         catch (System.Net.Http.HttpRequestException) { return Error("OFFLINE"); }
         catch (Exception) { return Error("FAILED"); }
-        finally { if (acquired) _serial.Release(); }
+        finally
+        {
+            if (_reads.GetValueOrDefault(session) == timeout) _reads.Remove(session);
+            if (acquired) _serial.Release();
+        }
+
+        string Replay((string Key, Access Access) priorPlay) =>
+            priorPlay.Access.Revoked ? Error("STALE_MEDIA") :
+            priorPlay.Key == key ? Success() : Error("INVALID_ARGUMENT");
 
         string Success() => JsonSerializer.Serialize(new
         {

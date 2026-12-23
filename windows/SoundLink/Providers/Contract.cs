@@ -9,11 +9,15 @@ internal interface ILibraryStore
 {
     string? Read(string name);
     void Write(string name, string? value);
+    bool HasRemovalMarker(string name);
+    void SetRemovalMarker(string name, bool pending);
 }
 
 internal interface IPlaybackLibrary : IDisposable
 {
     bool Connected { get; }
+    // Rotates on a committed sign-in or revocation, never on token refresh.
+    CancellationToken Authorization => default;
     Task<LibraryPage> QueueAsync(CancellationToken ct);
     Task<LibraryPage> PlaylistsAsync(CancellationToken ct);
     void Disconnect();

@@ -44,11 +44,11 @@ namespace SoundLink.Media
     }
     internal sealed class WindowsPlayer : IPlayer
     {
-        public WindowsPlayer(object session, object dispatcher, Action changed) => throw new NotSupportedException();
-        public string Id => throw new NotSupportedException();
+        public WindowsPlayer(object session, object dispatcher, Action changed) => Id = (string)session;
+        public string Id { get; }
         public Artwork? Image => null;
-        public bool Matches(object? other) => false;
-        public MediaSource Read() => throw new NotSupportedException();
+        public bool Matches(object? other) => other as string == Id;
+        public MediaSource Read() => new() { Id = Id, App = "External", Playback = "paused" };
         public Task<bool> SendAsync(string action, int? value, CancellationToken ct) => throw new NotSupportedException();
         public void Dispose() { }
     }
@@ -81,11 +81,18 @@ namespace Windows.Media.Control
     public sealed class CurrentSessionChangedEventArgs { }
     public sealed class GlobalSystemMediaTransportControlsSessionManager
     {
-        public static Manager RequestAsync() => new();
+        public static Manager Latest { get; private set; } = null!;
+        public static Manager RequestAsync() => Latest = new();
         public Task<Manager> AsTask(CancellationToken ct) => Task.FromResult(this);
-        public event Action<Manager, SessionsChangedEventArgs>? SessionsChanged { add { } remove { } }
+        public event Action<Manager, SessionsChangedEventArgs>? SessionsChanged;
         public event Action<Manager, CurrentSessionChangedEventArgs>? CurrentSessionChanged { add { } remove { } }
-        public List<object> GetSessions() => [];
-        public object? GetCurrentSession() => null;
+        private string? _current;
+        public void SetSession(string? id)
+        {
+            _current = id;
+            SessionsChanged?.Invoke(this, new SessionsChangedEventArgs());
+        }
+        public List<object> GetSessions() => _current == null ? [] : [_current];
+        public object? GetCurrentSession() => _current;
     }
 }

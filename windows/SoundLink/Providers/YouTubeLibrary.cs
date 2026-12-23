@@ -23,7 +23,7 @@ internal sealed class YouTubeLibrary : IPlaybackLibrary
     private const string LinkHint = "点播和读取队列需要电脑上的 YouTube Music 桌面插件。请开启 API Server，再到电脑端 SoundLink 设置中授权。";
     private readonly HttpClient _http;
     private readonly bool _ownsClient;
-    private readonly ILibraryStore _store;
+    private readonly StoredAuthorization _store;
     private readonly object _gate = new();
     private readonly SemaphoreSlim _serial = new(1, 1);
     private CancellationTokenSource _session = new();
@@ -40,16 +40,18 @@ internal sealed class YouTubeLibrary : IPlaybackLibrary
     private sealed record Playlist(List<Item> Tracks, bool Partial);
 
     public bool Connected { get { lock (_gate) return _credentials != null; } }
+    public CancellationToken Authorization { get { lock (_gate) return _session.Token; } }
+    internal RemovalState Removal { get { lock (_gate) return _store.Removal; } }
     public int Port { get { lock (_gate) return _credentials?.Port ?? DefaultPort; } }
 
     public YouTubeLibrary(ILibraryStore store, HttpClient? http = null)
     {
-        _store = store;
+        _store = new(store, StoreKey);
         _ownsClient = http == null;
         _http = http ?? YouTubeLoopback.CreateClient();
         try
         {
-            if (store.Read(StoreKey) is not { Length: > 0 and < 16_384 } raw) return;
+            if (_store.Load() is not { Length: > 0 and < 16_384 } raw) return;
             var auth = JsonSerializer.Deserialize<Credentials>(raw);
             if (auth is { Port: >= 1024 and <= 65535 } && ValidToken(auth.Token)) _credentials = auth;
         }
@@ -87,7 +89,7 @@ internal sealed class YouTubeLibrary : IPlaybackLibrary
         {
             token.ThrowIfCancellationRequested();
             if (_disposed || previous != _session.Token) throw new LibraryException("AUTH_REQUIRED");
-            _store.Write(StoreKey, JsonSerializer.Serialize(auth));
+            _store.Save(JsonSerializer.Serialize(auth));
             _credentials = auth;
             old = _session;
             _session = new();
@@ -322,17 +324,23 @@ internal sealed class YouTubeLibrary : IPlaybackLibrary
 
     private void Reset(Credentials? expected, bool dispose)
     {
-        CancellationTokenSource old;
-        lock (_gate)
+        CancellationTokenSource? old = null;
+        try
         {
-            if (_disposed || (expected != null && !ReferenceEquals(expected, _credentials))) return;
-            _disposed = dispose;
-            _credentials = null;
-            old = _session;
-            if (!dispose) _session = new();
-            try { if (!dispose) _store.Write(StoreKey, null); }
-            finally { old.Cancel(); old.Dispose(); }
+            lock (_gate)
+            {
+                if (_disposed || (expected != null && !ReferenceEquals(expected, _credentials))) return;
+                _disposed = dispose;
+                _credentials = null;
+                old = _session;
+                if (!dispose)
+                {
+                    _session = new();
+                    _store.Remove();
+                }
+            }
         }
+        finally { old?.Cancel(); old?.Dispose(); }
     }
 
     public void Disconnect() => Reset(null, false);

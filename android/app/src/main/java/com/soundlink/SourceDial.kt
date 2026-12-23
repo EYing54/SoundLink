@@ -35,7 +35,6 @@ import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
@@ -48,20 +47,18 @@ internal fun closestPage(page: Int, index: Int, count: Int): Int {
     return page + if (forward > count / 2) forward - count else forward
 }
 
-private data class DialChoice(val index: Int, val confirmedAtPress: Int, val tappedPage: Int?)
-
 internal val Source.isLaunchTarget get() = launcherId == id && mediaId == null
 
 @Composable
-internal fun SourceDial(sources: List<Source>, selectedId: String?, onChange: (String) -> Unit) {
+internal fun SourceDial(sources: List<Source>, selectedId: String?, pendingId: String? = null, onChange: (String) -> Unit) {
     val ids = sources.map { it.id }
-    val selectedIndex = ids.indexOf(selectedId).coerceAtLeast(0)
+    val selectedIndex = ids.indexOf(pendingId?.takeIf { it in ids } ?: selectedId).coerceAtLeast(0)
     val c = MaterialTheme.colorScheme
     BoxWithConstraints(
-        Modifier.fillMaxWidth().height(56.dp),
+        Modifier.fillMaxWidth().height(66.dp),
         contentAlignment = Alignment.Center
     ) {
-        Box(Modifier.fillMaxWidth().height(46.dp).background(c.surfaceContainer, CircleShape))
+        Box(Modifier.fillMaxWidth().height(56.dp).background(c.surfaceContainer, CircleShape))
         if (sources.isEmpty()) {
             Text("暂无可用音源", Modifier.padding(horizontal = 18.dp),
                 style = MaterialTheme.typography.titleMedium, color = c.onSurfaceVariant)
@@ -103,16 +100,16 @@ internal fun SourceDial(sources: List<Source>, selectedId: String?, onChange: (S
             )
             val latestSelection by rememberUpdatedState(selectedIndex)
             val dispatch by rememberUpdatedState(onChange)
-            var awaiting by remember { mutableStateOf<DialChoice?>(null) }
+            var tap by remember { mutableStateOf<Int?>(null) }
             fun select(index: Int, tappedPage: Int? = null) {
-                if (index == (awaiting?.index ?: latestSelection)) {
-                    if (awaiting == null && tappedPage != null && sources[index].isLaunchTarget) {
+                if (index == latestSelection) {
+                    if (pendingId == null && tappedPage != null && sources[index].isLaunchTarget) {
                         haptic.performHapticFeedback(HapticFeedbackType.SegmentTick)
                         dispatch(ids[index])
                     }
                     return
                 }
-                awaiting = DialChoice(index, latestSelection, tappedPage)
+                tap = tappedPage
                 haptic.performHapticFeedback(HapticFeedbackType.SegmentTick)
                 dispatch(ids[index])
             }
@@ -141,24 +138,19 @@ internal fun SourceDial(sources: List<Source>, selectedId: String?, onChange: (S
                     }
                 }
             }
-            // A quick round trip A → B → A can still receive the B echo after the
-            // second gesture. Keep the latest intent until a fresh echo or timeout.
-            LaunchedEffect(pager, selectedId, awaiting) {
-                val pending = awaiting
+            // The VM owns pending intent, including rejection and timeout. A
+            // cancelled page animation must never cancel the acknowledgement timer.
+            LaunchedEffect(pager, selectedIndex, pendingId, tap) {
                 snapshotFlow { pager.isScrollInProgress }.first { !it }
                 val current = pager.settledPage
-                val page = pending?.tappedPage ?: closestPage(current, pending?.index ?: latestSelection, size)
+                val page = tap?.takeIf { it % size == selectedIndex && abs(it - current) <= 1 }
+                    ?: closestPage(current, selectedIndex, size)
                 if (current != page) pager.animateScrollToPage(page,
                     animationSpec = tween(260, easing = FastOutSlowInEasing))
-                if (pending != null) {
-                    if (pending.index != latestSelection || pending.confirmedAtPress == pending.index) {
-                        delay(2300L)
-                    }
-                    if (awaiting == pending) awaiting = null
-                }
+                tap = null
             }
             fun choose(step: Int) {
-                val target = (awaiting?.tappedPage ?: pager.currentPage) + step
+                val target = (tap ?: pager.currentPage) + step
                 if (target in 0 until pager.pageCount) select(target % size, target)
             }
             HorizontalPager(

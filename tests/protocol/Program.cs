@@ -13,6 +13,7 @@ var cases = new (string Name, Func<Fixture, Task> Run)[]
     ("Artwork payload limit is inclusive at 512 KiB", ArtworkSize),
     ("Reject malformed, deeply nested or oversized packets", InvalidPackets),
     ("Check message version and command identity", Envelope),
+    ("Only read-only library operations can bypass the control queue", LibraryReads),
     ("A stale epoch cannot issue commands or recover cached replies", Epoch),
     ("Play, pause, previous and next target the requested source", Playback),
     ("Playback carries the media ID for stale-track checks", PlaybackIdentity),
@@ -57,6 +58,31 @@ static string Command(string action, string? target = "alpha", string? media = n
     string? volumeEpoch = null) =>
     JsonSerializer.Serialize(new { v = 1, type = "command", id, action, target, mediaId = media,
         value, mode, epoch, volumeEpoch });
+
+static Task LibraryReads(Fixture _)
+{
+    const string prefix = """{"v":1,"type":"library","id":"req","target":"player","action":""";
+    foreach (string action in new[] { "queue", "playlists", "open", "more" })
+    {
+        var read = Protocol.GetLibraryRead(prefix + JsonSerializer.Serialize(action) + "}")
+            ?? throw new InvalidOperationException(action);
+        using var packet = JsonDocument.Parse(read.RateLimited());
+        var data = packet.RootElement;
+        Equal(1, data.GetProperty("v").GetInt32());
+        Equal("library", data.GetProperty("type").GetString());
+        Equal("req", data.GetProperty("id").GetString());
+        Equal("player", data.GetProperty("target").GetString());
+        Equal(action, data.GetProperty("action").GetString());
+        Equal("RATE_LIMIT", data.GetProperty("code").GetString());
+        Equal("error", data.GetProperty("status").GetString());
+        Equal(0, data.GetProperty("items").GetArrayLength());
+    }
+    foreach (var message in new[] { "null", "{", Command("pause"), prefix + "\"play\"}",
+        prefix + "\"queue\",\"action\":\"play\"}", prefix + "\"open\",\"type\":\"command\"}",
+        prefix + "\"open\",\"v\":2}", prefix + "\"open\",\"id\":null}" })
+        Equal(null, Protocol.GetLibraryRead(message));
+    return Task.CompletedTask;
+}
 
 static async Task Hello(Fixture f)
 {

@@ -46,6 +46,7 @@ import com.soundlink.transport.PcDevice
 @Composable
 internal fun RemotePanel(vm: RemoteViewModel) {
     val panel = vm.panel ?: return
+    if (panel == Panel.Devices) return // The player expands its own device header.
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     fun dismiss() = vm.open(if (panel == Panel.Pin) Panel.Devices else null)
     ModalBottomSheet(
@@ -72,7 +73,7 @@ internal fun RemotePanel(vm: RemoteViewModel) {
                 }
                 when (panel) {
                     Panel.Settings -> Settings(vm)
-                    Panel.Devices -> Devices(vm)
+                    Panel.Devices -> Unit
                     Panel.Pin -> PairDevice(vm)
                 }
             }
@@ -217,7 +218,7 @@ private fun Settings(vm: RemoteViewModel) {
 }
 
 @Composable
-private fun Devices(vm: RemoteViewModel) {
+internal fun Devices(vm: RemoteViewModel) {
     var manual by remember { mutableStateOf(false) }
     var toForget by remember { mutableStateOf<PcDevice?>(null) }
     val saved = vm.saved
@@ -227,7 +228,7 @@ private fun Devices(vm: RemoteViewModel) {
     val connected = vm.connection == Connection.Connected
     val c = MaterialTheme.colorScheme
 
-    Text("请在同一局域网内打开电脑端 SoundLink 并允许手机连接。点选下方电脑，电脑将显示 15 秒有效的配对码。",
+    if (!connected) Text("请在同一局域网内打开电脑端 SoundLink，选择电脑后输入 15 秒内有效的配对码。",
         style = MaterialTheme.typography.bodyMedium, color = c.onSurfaceVariant)
     if (current != null && !connected) {
         Row(Modifier.fillMaxWidth().padding(top = 10.dp), verticalAlignment = Alignment.CenterVertically,

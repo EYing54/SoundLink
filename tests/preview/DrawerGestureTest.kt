@@ -30,7 +30,7 @@ import java.time.Duration
 @Config(sdk = [34], qualifiers = "zh-rCN-w390dp-h840dp-port-mdpi")
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 class DrawerGestureTest {
-    @Test fun swipe_up_on_page_and_handle_taps_control_a_real_queue() {
+    @Test fun only_an_upward_drag_on_the_grip_opens_the_queue() {
         val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
         val activity = controller.get()
         var bounds = Rect.Zero
@@ -50,10 +50,10 @@ class DrawerGestureTest {
         }
         fun waitMs(ms: Long) = shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(ms))
         waitMs(620)
-        fun gesture(from: Float, to: Float = from) {
+        fun gesture(from: Float, to: Float = from, x: Float = bounds.center.x) {
             val start = SystemClock.uptimeMillis()
             fun event(action: Int, y: Float) {
-                val e = MotionEvent.obtain(start, SystemClock.uptimeMillis(), action, bounds.center.x, y, 0)
+                val e = MotionEvent.obtain(start, SystemClock.uptimeMillis(), action, x, y, 0)
                 e.source = InputDevice.SOURCE_TOUCHSCREEN
                 activity.dispatchTouchEvent(e)
                 e.recycle()
@@ -66,16 +66,26 @@ class DrawerGestureTest {
         }
         val top = bounds.bottom - bounds.height * .57f
         val secondTrack = top + 48 + 53 + 25
+        val grip = bounds.bottom - 47
         gesture(bounds.center.y, bounds.top + 90)
         gesture(secondTrack)
-        assertEquals(listOf("q2"), requests)
-        gesture(top + 12)
+        gesture(grip)
+        gesture(secondTrack)
+        gesture(grip, bounds.top + 100, bounds.center.x - 90)
+        gesture(secondTrack)
+        gesture(bounds.bottom - 20, bounds.top + 100)
+        gesture(secondTrack)
+        assertEquals(emptyList<String>(), requests)
+        gesture(grip, bounds.top + 120)
         gesture(secondTrack)
         assertEquals(listOf("q2"), requests)
-        gesture(bounds.bottom - 32)
+        gesture(top + 12, bounds.bottom - 24)
+        gesture(secondTrack)
+        assertEquals(listOf("q2"), requests)
+        gesture(grip, bounds.top + 120)
         gesture(secondTrack)
         assertEquals(listOf("q2", "q2"), requests)
-        gesture(top + 12, bounds.bottom - 24)
+        gesture(bounds.top + 32)
         gesture(secondTrack)
         assertEquals(listOf("q2", "q2"), requests)
         controller.pause().stop().destroy()

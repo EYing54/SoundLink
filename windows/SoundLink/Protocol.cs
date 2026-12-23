@@ -28,6 +28,34 @@ internal sealed class Protocol(Func<MediaState> snapshot, Func<string, byte[]?> 
         obj.TryGetProperty(name, out var item) && item.ValueKind == JsonValueKind.Number &&
         item.TryGetInt32(out int v) ? v : null;
 
+    internal readonly record struct LibraryRead(string Id, string Target, string Action)
+    {
+        internal string RateLimited() => JsonSerializer.Serialize(new
+        {
+            v = 1, type = "library", Id, Target, Action, status = "error",
+            code = "RATE_LIMIT", items = Array.Empty<object>()
+        }, Json);
+    }
+
+    // Classify only the four read operations for concurrent dispatch. Use the
+    // same parser, field lookup and version checks as HandleAsync. In particular,
+    // a duplicate field must never make a play look like a read to the socket.
+    internal static LibraryRead? GetLibraryRead(string message)
+    {
+        try
+        {
+            using var doc = JsonDocument.Parse(message, new JsonDocumentOptions { MaxDepth = 8 });
+            var q = doc.RootElement;
+            if (q.ValueKind != JsonValueKind.Object || Number(q, "v") != 1 || Text(q, "type") != "library" ||
+                Text(q, "id") is not { Length: > 0 and <= 96 } id ||
+                Text(q, "target") is not { Length: > 0 and <= 96 } target) return null;
+            var action = Text(q, "action");
+            return action is "queue" or "playlists" or "open" or "more"
+                ? new LibraryRead(id, target, action) : null;
+        }
+        catch (JsonException) { return null; }
+    }
+
     private string Result(string? id, string code) => JsonSerializer.Serialize(new
     {
         v = 1, type = "result", id, status = code == "ok" ? "ok" : "error",

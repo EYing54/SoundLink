@@ -258,14 +258,66 @@ fun main(args: Array<String>) {
         check(command("plays") == "Spotify/星河,YouTube Music/雨声")
         println("PASS WSS library provider routing, authorization hints and stale selection rejection")
 
+        fun Session.holdList(): String {
+            val message = request(LibraryAction.Playlists)
+            check(command("slow-list") == "ok")
+            check(socket.send(message.toString()))
+            check(command("list-started") == "ok")
+            return message.getString("id")
+        }
+        fun Session.promptReply(): JSONObject = JSONObject(
+            checkNotNull(inbox.poll(3, TimeUnit.SECONDS)) { "Control blocked behind an unfinished library read" }
+        )
+        val blockedId = second.holdList()
+        val pause = commandPacket(libraryState.epoch, "pause", source.id)
+        val quieter = commandPacket(libraryState.epoch, "setVolume", value = 15,
+            volumeEpoch = libraryState.volumeEpoch)
+        check(second.socket.send(pause.toString()) && second.socket.send(quieter.toString()))
+        for (message in listOf(pause, quieter)) {
+            val reply = second.promptReply()
+            check(reply.getString("type") == "result" && reply.getString("status") == "ok")
+            check(reply.getString("id") == message.getString("id"))
+        }
+        check(second.exchange(hello, "state").getInt("volume") == 15)
+        check(command("release-list") == "released")
+        val released = second.promptReply()
+        check(released.getString("id") == blockedId && released.getString("status") == "ok")
+        println("PASS WSS pause, volume and state complete in order while a playlist read is blocked")
+
+        val superseded = second.holdList()
+        val latest = request(LibraryAction.Queue)
+        check(second.socket.send(latest.toString()))
+        val responses = List(2) { second.promptReply() }.associateBy { it.getString("id") }
+        check(responses.getValue(superseded).getString("code") in setOf("STALE_STATE", "TIMEOUT"))
+        check(responses.getValue(latest.getString("id")).getString("code") == "OK")
+        check(command("list-cancelled") == "cancelled")
+        val abandoned = Session().apply { expect("ready") }
+        abandoned.holdList()
+        abandoned.socket.cancel()
+        check(command("list-cancelled") == "cancelled")
+        println("PASS WSS supersession and disconnect cancel provider reads")
+
+        val saturated = Session().apply { expect("ready") }
+        check(command("block-reads") == "ok")
+        val burst = List(5) { request(LibraryAction.Queue) }
+        burst.forEach { check(saturated.socket.send(it.toString())) }
+        val limit = saturated.promptReply()
+        check(limit.getString("code") == "RATE_LIMIT" && limit.getString("id") == burst.last().getString("id"))
+        check(saturated.exchange(hello, "state").getInt("volume") == 15)
+        saturated.socket.cancel()
+        check(command("library") == "ok")
+        println("PASS WSS bounded outstanding reads and responsive control path")
+
         val challenge = JSONObject(command("hold"))
         val oldResponse = checkNotNull(Handshake(pc.id, phone, false).accept(challenge))
         val preRemoval = Session(true)
         preRemoval.prompt()
+        samePhone.holdList()
         check(command("queue") == "ok")
         check(first.socket.send(switch))
         check(command("arrived") == "a.next")
         check(command("remove $phoneId") == "1")
+        check(command("list-cancelled") == "cancelled")
         check(command("finish") == "a.next")
         check(command("devices") == "$otherId+")
         first.next()

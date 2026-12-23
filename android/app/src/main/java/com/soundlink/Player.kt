@@ -1,6 +1,23 @@
 package com.soundlink
 
 import android.os.Build
+import androidx.activity.compose.BackHandler
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.foundation.interaction.PressInteraction
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.drawscope.clipPath
+import androidx.compose.ui.layout.layout
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.semantics.stateDescription
+import kotlinx.coroutines.flow.collectLatest
+import kotlin.math.hypot
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateDpAsState
@@ -16,7 +33,6 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.interaction.MutableInteractionSource
-import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -74,37 +90,41 @@ internal fun Player(vm: RemoteViewModel) {
         val edge = (previousEdge * .90f).coerceAtLeast(1.dp)
         val bottom = if (offline) 12.dp else DrawerPeek + DrawerMargin + 4.dp
         val scroll = rememberScrollState()
-        PlaylistDrawer(!offline, edge, h, source, vm::playQueue, vm.library) {
-            Column(
-                Modifier.width(width).padding(bottom = bottom)
-                    .verticalScroll(scroll, enabled = scroll.maxValue > 0)
-                    .heightIn(min = (h - bottom).coerceAtLeast(1.dp))
-                    .padding(horizontal = padding).padding(top = if (compact) 2.dp else 5.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = if (wide) Arrangement.Center else Arrangement.SpaceBetween
-            ) {
-                DeviceBar(vm)
-                if (wide) {
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(32.dp),
-                        verticalAlignment = Alignment.CenterVertically) {
-                        Column(Modifier.weight(.95f), horizontalAlignment = Alignment.CenterHorizontally) {
-                            TrackName(source, offline, compact)
-                            Spacer(Modifier.height(5.dp))
+        val expanded = vm.panel == Panel.Devices
+        val bodyHeight = (h - 48.dp).coerceAtLeast(1.dp)
+        PlaylistDrawer(!offline && !expanded && !vm.switchPending, drawerWidth(edge, width),
+            h, source, vm::playQueue, vm.library, vm::refreshLocal, vm.refreshingLocal) {
+            Column(Modifier.fillMaxSize().clipToBounds(), horizontalAlignment = Alignment.CenterHorizontally) {
+                DeviceBar(vm, expanded, width, padding, h)
+                // Keep the resting geometry while the menu pushes the whole player down.
+                Box(Modifier.weight(1f).fillMaxWidth().clipToBounds()
+                    .wrapContentHeight(Alignment.Top, unbounded = true).height(bodyHeight),
+                    contentAlignment = Alignment.TopCenter) {
+                    Column(
+                        Modifier.width(width).padding(bottom = bottom)
+                            .verticalScroll(scroll)
+                            .heightIn(min = (bodyHeight - bottom).coerceAtLeast(1.dp))
+                            .padding(horizontal = padding),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = if (wide) Arrangement.Center else Arrangement.SpaceEvenly
+                    ) {
+                        if (wide) {
+                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(32.dp),
+                                verticalAlignment = Alignment.CenterVertically) {
+                                Column(Modifier.weight(.95f), horizontalAlignment = Alignment.CenterHorizontally) {
+                                    TrackName(source, offline, compact, edge)
+                                    Artwork(vm.artwork, source, edge)
+                                }
+                                Column(Modifier.weight(1.05f), horizontalAlignment = Alignment.CenterHorizontally) {
+                                    Controls(vm, media, compact)
+                                }
+                            }
+                        } else {
+                            TrackName(source, offline, compact, edge)
                             Artwork(vm.artwork, source, edge)
-                        }
-                        Column(Modifier.weight(1.05f), horizontalAlignment = Alignment.CenterHorizontally) {
                             Controls(vm, media, compact)
                         }
                     }
-                } else {
-                    TrackName(source, offline, compact)
-                    Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
-                        Spacer(Modifier.height(if (compact) 4.dp else 10.dp))
-                        Artwork(vm.artwork, source, edge)
-                        Spacer(Modifier.height(if (compact) 1.dp else 6.dp))
-                        Controls(vm, media, compact)
-                    }
-                    Spacer(Modifier.height(0.dp))
                 }
             }
         }
@@ -112,7 +132,7 @@ internal fun Player(vm: RemoteViewModel) {
 }
 
 @Composable
-private fun DeviceBar(vm: RemoteViewModel) {
+private fun DeviceBar(vm: RemoteViewModel, expanded: Boolean, width: Dp, padding: Dp, viewport: Dp) {
     val c = MaterialTheme.colorScheme
     val label = when (vm.connection) {
         Connection.Connected -> vm.pc?.name ?: "已连接"
@@ -121,32 +141,64 @@ private fun DeviceBar(vm: RemoteViewModel) {
         Connection.Pairing -> "正在配对"
         Connection.Offline -> "选择电脑"
     }
-    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween,
-        verticalAlignment = Alignment.CenterVertically) {
-        Box(Modifier.weight(1f)) {
-            TextButton(
-                onClick = { vm.open(Panel.Devices) },
-                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
-                colors = ButtonDefaults.textButtonColors(
-                    containerColor = c.surfaceContainerHigh, contentColor = c.onSurfaceVariant
-                )
-            ) {
-                Icon(Icons.Rounded.Computer, null, Modifier.size(17.dp))
-                Spacer(Modifier.width(7.dp))
-                Text(label, style = MaterialTheme.typography.labelLarge,
-                    modifier = Modifier.weight(1f, fill = false), maxLines = 1, overflow = TextOverflow.Ellipsis)
-                Spacer(Modifier.width(5.dp))
-                Icon(Icons.Rounded.ExpandMore, null, Modifier.size(17.dp))
+    val reveal by animateFloatAsState(if (expanded) 1f else 0f,
+        tween(if (expanded) 380 else 265, easing = FastOutSlowInEasing), label = "设备菜单展开")
+    var anchorWidth by remember { mutableIntStateOf(0) }
+    BackHandler(expanded) { vm.open(null) }
+    Column(Modifier.width(width).padding(horizontal = padding)
+        .drawBehind {
+            val inset = 4.dp.toPx() * (1f - reveal)
+            val chipWidth = anchorWidth.toFloat().coerceAtMost(size.width)
+            val w = chipWidth + (size.width - chipWidth) * (reveal * 1.65f).coerceAtMost(1f)
+            val r = 21.dp.toPx()
+            drawRoundRect(c.surfaceContainerHigh, Offset(0f, inset), Size(w, size.height - inset * 2),
+                CornerRadius(r))
+        }) {
+        Row(Modifier.fillMaxWidth().height(48.dp), horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically) {
+            Box(Modifier.weight(1f)) {
+                TextButton(
+                    onClick = { vm.open(if (expanded) null else Panel.Devices) },
+                    modifier = Modifier.onSizeChanged { anchorWidth = it.width }
+                        .semantics { stateDescription = if (expanded) "设备菜单已展开" else "设备菜单已收起" },
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                    colors = ButtonDefaults.textButtonColors(contentColor = c.onSurfaceVariant)
+                ) {
+                    Icon(Icons.Rounded.Computer, null, Modifier.size(17.dp))
+                    Spacer(Modifier.width(7.dp))
+                    Text(label, style = MaterialTheme.typography.labelLarge,
+                        modifier = Modifier.weight(1f, fill = false), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Spacer(Modifier.width(5.dp))
+                    Icon(Icons.Rounded.ExpandMore, if (expanded) "收起设备菜单" else "连接电脑",
+                        Modifier.size(17.dp).graphicsLayer { rotationZ = 180f * reveal })
+                }
+            }
+            IconButton(onClick = { vm.open(Panel.Settings) }) {
+                Icon(Icons.Rounded.Settings, "设置", tint = c.onSurface)
             }
         }
-        IconButton(onClick = { vm.open(Panel.Settings) }) {
-            Icon(Icons.Rounded.Settings, "设置", tint = c.onSurface)
+        if (expanded || reveal > 0f) {
+            // The menu is measured at full size. Animate its occupied height
+            // while a radial mask grows out from the original device chip.
+            Column(Modifier.fillMaxWidth().clipToBounds().layout { measurable, constraints ->
+                val full = measurable.measure(constraints.copy(minHeight = 0))
+                layout(full.width, (full.height * reveal).roundToInt()) { full.placeRelative(0, 0) }
+            }.drawWithContent {
+                val center = Offset(anchorWidth / 2f, -24.dp.toPx())
+                val radius = anchorWidth / 2f + hypot(size.width, size.height) * reveal
+                val mask = Path().apply { addOval(Rect(center, radius)) }
+                clipPath(mask) { this@drawWithContent.drawContent() }
+            }.heightIn(max = (viewport * .70f).coerceIn(120.dp, 560.dp))
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 14.dp).padding(bottom = 10.dp)) {
+                Devices(vm)
+            }
         }
     }
 }
 
 @Composable
-private fun TrackName(source: Source?, offline: Boolean, compact: Boolean) {
+private fun TrackName(source: Source?, offline: Boolean, compact: Boolean, edge: Dp) {
     val title = when {
         offline -> "SoundLink"
         source == null -> "等待播放"
@@ -157,7 +209,7 @@ private fun TrackName(source: Source?, offline: Boolean, compact: Boolean) {
         source == null -> "在电脑上播放音乐或视频"
         else -> source.artist ?: source.app.takeIf { it != title }
     }
-    Column(Modifier.fillMaxWidth().padding(top = if (compact) 3.dp else 9.dp, bottom = 4.dp)) {
+    Column(Modifier.width(edge).padding(top = if (compact) 2.dp else 6.dp, bottom = if (compact) 5.dp else 10.dp)) {
         Text(title, maxLines = if (compact) 1 else 2, overflow = TextOverflow.Ellipsis,
             color = MaterialTheme.colorScheme.onSurface, fontWeight = FontWeight.SemiBold,
             style = if (compact) MaterialTheme.typography.headlineSmall else MaterialTheme.typography.headlineMedium)
@@ -237,15 +289,16 @@ private fun Controls(vm: RemoteViewModel, media: MediaState?, compact: Boolean) 
     }
     val source = media.current
     val space = if (compact) 3.dp else 10.dp
+    val locked = vm.switchPending || vm.refreshingLocal
     Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(space)) {
         Column(horizontalAlignment = Alignment.CenterHorizontally) {
-            key(media.epoch, source?.id, source?.mediaId) {
-                Progress(source, media.receivedAt, vm::seek)
+            key(media.epoch, source?.id, source?.mediaId, locked) {
+                Progress(source, media.receivedAt, vm::seek, locked)
             }
-            Transport(source, vm::playback, compact)
+            Transport(source, vm::playback, compact, locked)
         }
-        SourceDial(media.sources, media.selected, vm::changeSource)
+        SourceDial(media.sources, media.selected, vm.pendingSourceId, vm::changeSource)
         key(media.epoch) { OutputVolume(media.volume, media.volumeEpoch, vm::volume) }
     }
 }
@@ -277,38 +330,29 @@ private fun Offline(vm: RemoteViewModel) {
 }
 
 @Composable
-private fun Transport(source: Source?, onTap: (Source, String) -> Unit, compact: Boolean) {
+internal fun Transport(source: Source?, onTap: (Source, String) -> Unit, compact: Boolean, locked: Boolean = false) {
     val haptics = LocalHapticFeedback.current
-    val interaction = remember { MutableInteractionSource() }
-    val pressed by interaction.collectIsPressedAsState()
-    val scale by animateFloatAsState(if (pressed) .92f else 1f,
-        spring(dampingRatio = .76f, stiffness = 680f), label = "播放按钮按压")
     fun perform(action: String) {
-        source ?: return
+        if (source == null || locked) return
         haptics.performHapticFeedback(HapticFeedbackType.VirtualKey)
         onTap(source, action)
     }
     val playing = source?.playing == true
     val enabled = if (playing) source?.canPause == true else source?.canPlay == true
-    val radius by animateDpAsState(if (playing) 23.dp else 42.dp, tween(250), label = "播放按钮形状")
-    val color by animateColorAsState(
-        if (playing) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.primary,
-        label = "播放按钮颜色"
-    )
-    Row(horizontalArrangement = Arrangement.spacedBy(if (compact) 18.dp else 28.dp),
+    val side = if (compact) 66.dp else 80.dp
+    val radius by animateDpAsState(if (playing) side / 2 else side * .22f, tween(240), label = "播放按钮形状")
+    val c = MaterialTheme.colorScheme
+    val color by animateColorAsState(if (playing) c.primaryContainer else c.primary, label = "播放按钮颜色")
+    Row(horizontalArrangement = Arrangement.spacedBy(if (compact) 18.dp else 26.dp),
         verticalAlignment = Alignment.CenterVertically) {
-        Skip(Icons.Rounded.SkipPrevious, "上一曲", source?.canPrevious == true) {
-            perform("previous")
-        }
+        Skip(Icons.Rounded.SkipPrevious, "上一曲", !locked && source?.canPrevious == true, compact) { perform("previous") }
+        val interaction = remember { MutableInteractionSource() }
         FilledIconButton(
-            onClick = { perform(if (playing) "pause" else "play") },
-            interactionSource = interaction,
-            modifier = Modifier.size(if (compact) 68.dp else 80.dp)
-                .graphicsLayer { scaleX = scale; scaleY = scale },
-            enabled = enabled, shape = RoundedCornerShape(radius),
+            onClick = { perform(if (playing) "pause" else "play") }, interactionSource = interaction,
+            modifier = Modifier.size(side).jelly(interaction),
+            enabled = !locked && enabled, shape = RoundedCornerShape(radius),
             colors = IconButtonDefaults.filledIconButtonColors(
-                containerColor = color, contentColor = if (playing) MaterialTheme.colorScheme.onPrimaryContainer
-                else MaterialTheme.colorScheme.onPrimary
+                containerColor = color, contentColor = if (playing) c.onPrimaryContainer else c.onPrimary
             )
         ) {
             AnimatedContent(playing, label = "播放状态", transitionSpec = {
@@ -316,20 +360,44 @@ private fun Transport(source: Source?, onTap: (Source, String) -> Unit, compact:
                     (fadeOut(tween(95)) + scaleOut(tween(110), targetScale = .8f))
             }) {
                 Icon(if (it) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
-                    if (it) "暂停" else "播放", Modifier.size(40.dp))
+                    if (it) "暂停" else "播放", Modifier.size(if (compact) 34.dp else 40.dp))
             }
         }
-        Skip(Icons.Rounded.SkipNext, "下一曲", source?.canNext == true) {
-            perform("next")
-        }
+        Skip(Icons.Rounded.SkipNext, "下一曲", !locked && source?.canNext == true, compact) { perform("next") }
     }
 }
 
 @Composable
-private fun Skip(icon: ImageVector, label: String, enabled: Boolean, onClick: () -> Unit) {
-    IconButton(onClick, Modifier.size(54.dp), enabled = enabled,
-        colors = IconButtonDefaults.iconButtonColors(contentColor = MaterialTheme.colorScheme.onSurface)) {
-        Icon(icon, label, Modifier.size(34.dp))
+private fun Modifier.jelly(interaction: MutableInteractionSource): Modifier {
+    val compression = remember(interaction) { Animatable(0f) }
+    LaunchedEffect(interaction) {
+        interaction.interactions.collectLatest { event ->
+            when (event) {
+                is PressInteraction.Press -> compression.animateTo(1f, tween(95))
+                is PressInteraction.Release -> {
+                    // Even a very short tap gets a visible compression frame.
+                    if (compression.value < .64f) compression.snapTo(.64f)
+                    compression.animateTo(0f, spring(dampingRatio = .39f, stiffness = 555f))
+                }
+                is PressInteraction.Cancel -> compression.animateTo(0f, tween(125))
+            }
+        }
+    }
+    return graphicsLayer {
+        scaleX = 1f - compression.value * .085f
+        scaleY = 1f - compression.value * .135f
+    }
+}
+
+@Composable
+private fun Skip(icon: ImageVector, label: String, enabled: Boolean, compact: Boolean, onClick: () -> Unit) {
+    val interaction = remember { MutableInteractionSource() }
+    val c = MaterialTheme.colorScheme
+    FilledIconButton(onClick, Modifier.size(if (compact) 48.dp else 56.dp).jelly(interaction),
+        enabled = enabled, interactionSource = interaction,
+        colors = IconButtonDefaults.filledIconButtonColors(containerColor = c.surfaceContainerHigh,
+            contentColor = c.onSurfaceVariant)) {
+        Icon(icon, label, Modifier.size(if (compact) 26.dp else 30.dp))
     }
 }
 
@@ -342,7 +410,7 @@ internal fun timestamp(value: Long): String {
 }
 
 @Composable
-private fun Progress(source: Source?, at: Long, seek: (Source, Long) -> Unit) {
+private fun Progress(source: Source?, at: Long, seek: (Source, Long) -> Unit, locked: Boolean) {
     val c = MaterialTheme.colorScheme
     if (source == null || !source.progressAvailable) {
         Box(Modifier.fillMaxWidth().height(60.dp), contentAlignment = Alignment.Center) {
@@ -368,7 +436,7 @@ private fun Progress(source: Source?, at: Long, seek: (Source, Long) -> Unit) {
     Column(Modifier.fillMaxWidth()) {
         if (source.canSeek) {
             Slider(
-                value = current.toFloat() / duration,
+                value = current.toFloat() / duration, enabled = !locked,
                 modifier = Modifier.fillMaxWidth().semantics { contentDescription = "播放进度" },
                 onValueChange = { drag = it },
                 onValueChangeFinished = {

@@ -4,12 +4,17 @@
     <TargetFramework>net10.0</TargetFramework>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
+    <!-- Exercise the marker and deletion paths against dummy files only. -->
+    <NoWarn>CA1416</NoWarn>
   </PropertyGroup>
   <ItemGroup>
     <FrameworkReference Include="Microsoft.AspNetCore.App" />
+    <PackageReference Include="System.Security.Cryptography.ProtectedData" Version="10.0.0" />
     <Compile Include="../../windows/SoundLink/Protocol.cs" />
     <Compile Include="../../windows/SoundLink/Media/MediaState.cs" />
     <Compile Include="../../windows/SoundLink/Providers/Contract.cs" />
+    <Compile Include="../../windows/SoundLink/Providers/StoredAuthorization.cs" />
+    <Compile Include="../../windows/SoundLink/Providers/LibraryStore.cs" />
     <Compile Include="../../windows/SoundLink/Providers/GooglePlaylists.cs" />
     <Compile Include="../../windows/SoundLink/Providers/DesktopLogin.cs" />
     <Compile Include="../../windows/SoundLink/Providers/LibraryRouter.cs" />

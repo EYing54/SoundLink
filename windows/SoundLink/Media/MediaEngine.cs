@@ -196,7 +196,7 @@ public sealed class MediaEngine : IDisposable
         if (_control.Selected is { } selected && _players.GetValueOrDefault(selected) is DesktopLaunchers)
             _control.Reconcile(null);
         var sources = _players.Values.Where(p => p is not ILaunchTarget target ||
-                target.Descriptor.Id == _control.Selected || (p == _local && _local.Read().Queue.Count > 0))
+                target.Descriptor.Id == _control.Selected || (p == _local && _local.Read().MediaId != null))
             .Select(p => p.Read()).ToArray();
         if (State.Selected == _control.Selected && State.Volume == _volume.Percent &&
             State.VolumeEpoch == _volume.Epoch &&

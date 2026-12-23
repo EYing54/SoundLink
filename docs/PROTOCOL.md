@@ -1,6 +1,6 @@
 # SoundLink 通信协议 v1
 
-本文记录 0.4.0 的实际实现。代码入口包括 Windows 的 `Transport/LinkServer.cs`、`Transport/Handshake.cs`、`Protocol.cs` 以及 Android 的 `transport/`、`MediaProtocol.kt`、`RemoteViewModel.kt`。电脑后台保存实际的媒体状态，手机发出播放指令。
+本文记录 0.4.1 的实际实现。代码入口包括 Windows 的 `Transport/LinkServer.cs`、`Transport/Handshake.cs`、`Protocol.cs` 以及 Android 的 `transport/`、`MediaProtocol.kt`、`RemoteViewModel.kt`。电脑后台保存实际的媒体状态，手机发出播放指令。
 
 ## 发现与身份
 
@@ -17,7 +17,7 @@
 2. 重连要求签名有效且公钥摘要已获授权。新配对由手机发起。电脑同一时间只接受一个请求，每个服务实例在 60 秒内最多生成五次 PIN。六位随机数字保留前导零，独立弹窗显示 15 秒。电脑发送 `pinRequired` 和剩余毫秒 `expiresInMs`。手机提示用户核对双方指纹，输入 PIN 后发送 `confirm`。配对仅在原连接上有效，一次验证后作废。成功、超时、拒绝、断开和关闭接收都会结束本次请求。
 3. 双端使用 Bouncy Castle 的 J-PAKE 实现。参加者分别为 `windows-{电脑证书摘要}` 与 `android-{手机公钥摘要}`。按 `jp1`、`jp2`、`jp3` 交换参数和确认值。`values` 为大端有符号整数的 Base64 数组，长度分别为 6、3、1。PIN 不放入消息，不保存为重连口令。
 4. 验证通过后电脑发 `ready`。失败返回 `denied` 或断开。客户端收到 ready 再发 hello。电脑可移除单个公钥或移除全部配对。单独移除会断开该公钥的全部连接并阻止撤销前的握手生效。关闭接收保留许可列表。撤销或停止服务会取消对应连接的命令，取消信号沿 WPF 调度、协议处理、排队等待、播放器确认和音量写入传递。已经交给系统执行的动作无法撤回。
-5. 手机撤销时移除保存的连接信息，使用独立的已认证连接发送 `{"v":1,"type":"unpair"}`。电脑只按此连接的公钥撤销，任何传入目标都不能指定其他手机。保存后发送 `unpaired` 并断开。手机最多等待六秒，然后尝试删除 Keystore 密钥。电脑未确认时手机显示提示，用户可在电脑端清理残留记录。
+5. 手机撤销时移除保存的连接信息，使用独立的已认证连接发送 `{"v":1,"type":"unpair"}`。电脑只按此连接的公钥撤销，任何传入目标都不能指定其他手机。保存后发送 `unpaired` 并断开。手机按电脑指纹分别处理。优先使用已认证的当前地址，失败后尝试同指纹的其他已知地址，合计最多等待 8 秒，然后尝试删除 Keystore 密钥。期间可连接其他电脑。电脑未确认时手机显示提示，用户可在电脑端清理残留记录。
 
 ## 媒体消息
 
@@ -59,9 +59,9 @@
 | more | key 是上次返回的 more，读取下一页 |
 | play | key 是可播放行的 id，执行本机绑定的操作。只把成功的点播计入最近控制者 |
 
-回复带原 id、target、action、status、code、可选 hint 和 more，以及 items 数组。行字段为 id、title、artist、current、canOpen、canPlay。id 和 more 均为随机 32 位十六进制操作编号。桌面内存保存其对应的操作，绑定到已认证连接和音源，15 分钟有效，最多保留 4096 个。切换目标或更改授权时整批失效。每分钟最多受理 90 次列表请求，串行操作的单次预算为 10 秒。成功点播按连接和请求 id 去重，保留最近 512 条。常见错误有 AUTH_REQUIRED、NO_DEVICE、DENIED、PREMIUM、OFFLINE、STALE_MEDIA、STALE_STATE、TIMEOUT 和 RATE_LIMIT。手机只接受对应的请求，在 12 秒后停止等待，关闭抽屉时清除浏览状态。
+回复带原 id、target、action、status、code、可选 hint 和 more，以及 items 数组。行字段为 id、title、artist、current、canOpen、canPlay。id 和 more 均为随机 32 位十六进制操作编号。桌面内存保存其对应的操作，绑定到已认证连接和音源，15 分钟有效，最多保留 4096 个。切换目标时旧目标的操作失效。授权变更仅使依赖该账户或插件的操作失效。每分钟最多受理 90 次列表请求，单次预算为 10 秒。每条连接最多保留 4 个在途只读请求，新查询可取消同连接的旧查询。控制指令按序处理，无需等待只读查询完成。成功点播按连接和请求 id 去重，保留最近 512 条。常见错误有 AUTH_REQUIRED、NO_DEVICE、DENIED、PREMIUM、OFFLINE、STALE_MEDIA、STALE_STATE、TIMEOUT 和 RATE_LIMIT。手机只接受对应的请求，在 12 秒后停止等待，关闭抽屉时清除浏览状态。当前队列的曲目标识变化时，手机等待 650 毫秒合并连续更新。浏览歌单时保留当前位置。
 
-Spotify、Google 登录仅从 Windows 界面发起，浏览器授权使用随机 state、PKCE S256、本机临时监听和三分钟截止时间。Spotify 使用固定的 `127.0.0.1:43819/callback`，Google 使用随机本机端口。只信任代码内固定的厂商端点，忽略导入文件中的 URL。桌面插件连接校验本机 IPv4 监听地址、已连接套接字所属进程和播放器安装位置，拒绝匿名访问模式。账户和插件凭据分别以当前用户 DPAPI 保护，保存在 `%LOCALAPPDATA%\SoundLink\*.dpapi`。不向手机发送令牌、文件路径、播放器设备 ID 或外部歌单 URI。已配对手机仍可浏览已连接账号的私密歌单，Windows 本机同用户进程不在这个隔离边界内。
+Spotify、Google 登录仅从 Windows 界面发起，浏览器授权使用随机 state、PKCE S256、本机临时监听和三分钟截止时间。Spotify 使用固定的 `127.0.0.1:43819/callback`，Google 使用随机本机端口。只信任代码内固定的厂商端点，忽略导入文件中的 URL。桌面插件连接校验本机 IPv4 监听地址、已连接套接字所属进程和播放器安装位置，拒绝匿名访问模式。账户和插件凭据分别以当前用户 DPAPI 保护，保存在 `%LOCALAPPDATA%\SoundLink\*.dpapi`。删除凭据前先尝试写入 `.dpapi.revoked` 标记，重启时跳过已标记的凭据。删除失败时提供重试，无法持久停用时在界面警告。Google 令牌刷新后再次收到 401 会停用该授权。应用不向手机发送令牌、文件路径、播放器设备 ID 或外部歌单 URI。已配对手机仍可浏览已连接账号的私密歌单，Windows 本机同用户进程不在这个隔离边界内。
 
 ## 升级兼容
 
@@ -69,6 +69,6 @@ Spotify、Google 登录仅从 Windows 界面发起，浏览器授权使用随机
 
 ## 切换和隐私边界
 
-默认 selectOnly 只选择目标，必要时启动指定应用或加载本地队列，不发送自动暂停或播放指令。开启 autoPlay 时，先确认原音源暂停再播放新目标。多个其他应用同时播放时不任意选择其中之一暂停。播放器自行启动时的行为由其自己的设置决定。
+手机在最新切换结果和对应序号的状态都到达前，暂时禁用针对旧媒体的操作。8 秒未完成则超时。默认 selectOnly 只选择目标，必要时启动指定应用或加载本地队列，不发送自动暂停或播放指令。开启 autoPlay 时，先确认原音源暂停再播放新目标。多个其他应用同时播放时不任意选择其中之一暂停。播放器自行启动时的行为由其自己的设置决定。
 
 已授权手机能看到系统媒体会话摘要、受支持的应用清单和加载的本地音乐标题，并能启动清单内的软件、控制播放和默认输出设备总音量。目录名与绝对路径不作为队列字段发送。服务不转发音频或浏览历史，不提供任意文件读取和命令执行。请只在可信局域网使用。局域网内其他设备仍可能发起请求，限流不能彻底防止干扰。此次检查参考 [OWASP WebSocket 指南](https://cheatsheetseries.owasp.org/cheatsheets/WebSocket_Security_Cheat_Sheet.html) 和 [Android Keystore 文档](https://developer.android.com/privacy-and-security/keystore)，验证范围见 [测试说明](TESTS.md)。

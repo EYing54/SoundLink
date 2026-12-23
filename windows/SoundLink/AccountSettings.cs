@@ -24,29 +24,30 @@ public partial class MainWindow
     private async Task<string> HandleLibrary(JsonElement request, CancellationToken ct)
     {
         var response = await _library.HandleAsync(request, ct);
-        if (!_exiting && _pending == null)
-        {
-            if (!_spotify.Connected && SpotifyForm.Visibility == Visibility.Collapsed) SpotifyStatus.Text = "请重新连接。";
-            if (!_youtube.Connected && YoutubeForm.Visibility == Visibility.Collapsed) YoutubeStatus.Text = "请重新连接。";
-            if (!_google.Connected && GoogleForm.Visibility == Visibility.Collapsed) GoogleStatus.Text = "请重新授权。";
-            RefreshAccounts();
-        }
+        if (!_exiting) RefreshAccounts(fromRequest: true);
         return response;
     }
 
-    private void RefreshAccounts()
+    private void RefreshAccounts(bool fromRequest = false)
     {
-        void Show(Button button, StackPanel form, bool connected)
+        void Show(Button button, StackPanel form, TextBlock status, bool connected, RemovalState removal)
         {
-            button.Content = _pending == button ? "取消" : connected ? "断开连接" :
+            bool retry = removal != RemovalState.None;
+            if (retry)
+                status.Text = removal == RemovalState.Pending
+                    ? "本机已停用此授权，重启也不会载入。清除尚未完成，请检查文件占用和权限后重试。"
+                    : "本次运行已停用此授权，无法确认停用状态已保存。重启后可能恢复，请检查文件权限并重试清除。";
+            else if (fromRequest && !connected && form.Visibility == Visibility.Collapsed && button != _pending)
+                status.Text = button == GoogleAuth ? "Google 授权已失效，请重新导入并授权。" : "授权已失效，请重新连接。";
+            button.Content = _pending == button ? "取消" : retry ? "重试清除" : connected ? "断开连接" :
                 button == GoogleAuth ? "导入并授权" : "连接";
             button.IsEnabled = _pending == null || _pending == button;
-            form.Visibility = connected ? Visibility.Collapsed : Visibility.Visible;
+            form.Visibility = connected || retry ? Visibility.Collapsed : Visibility.Visible;
             form.IsEnabled = _pending == null;
         }
-        Show(SpotifyAuth, SpotifyForm, _spotify.Connected);
-        Show(YoutubeAuth, YoutubeForm, _youtube.Connected);
-        Show(GoogleAuth, GoogleForm, _google.Connected);
+        Show(SpotifyAuth, SpotifyForm, SpotifyStatus, _spotify.Connected, _spotify.Removal);
+        Show(YoutubeAuth, YoutubeForm, YoutubeStatus, _youtube.Connected, _youtube.Removal);
+        Show(GoogleAuth, GoogleForm, GoogleStatus, _google.Connected, _google.Removal);
     }
 
     private void ProviderHelp(object sender, RoutedEventArgs e)
@@ -86,13 +87,15 @@ public partial class MainWindow
         _pending = button;
         try
         {
-            _library.Invalidate();
-            if (spotify ? _spotify.Connected : youtube ? _youtube.Connected : _google.Connected)
+            RemovalState Removal() => spotify ? _spotify.Removal : youtube ? _youtube.Removal : _google.Removal;
+            if (Removal() != RemovalState.None ||
+                (spotify ? _spotify.Connected : youtube ? _youtube.Connected : _google.Connected))
             {
                 if (spotify) _spotify.Disconnect();
                 else if (youtube) _youtube.Disconnect();
                 else _google.Disconnect();
-                status.Text = "已清除本机授权。可在服务方的账号设置中撤销访问。";
+                if (Removal() == RemovalState.None)
+                    status.Text = "已清除本机授权。可在服务方的账号设置中撤销访问。";
                 return;
             }
             RefreshAccounts();
@@ -123,7 +126,7 @@ public partial class MainWindow
                 }
                 finally { CryptographicOperations.ZeroMemory(bytes); }
             }
-            status.Text = "已连接。在手机选择音源，上滑查看播放列表。";
+            status.Text = "已连接。在手机选择音源，按住底部横杠上滑查看播放列表。";
         }
         catch (OperationCanceledException) { status.Text = "已取消或等待超时，可重新连接。"; }
         catch (LibraryException ex) { status.Text = ex.Hint ?? (ex.Code switch
@@ -139,11 +142,7 @@ public partial class MainWindow
         {
             _pending = null;
             _authorizing = null;
-            if (!_exiting)
-            {
-                _library.Invalidate();
-                RefreshAccounts();
-            }
+            if (!_exiting) RefreshAccounts();
         }
     }
 }

@@ -18,20 +18,22 @@ internal sealed class GooglePlaylists : IDisposable
     private const string Scope = "https://www.googleapis.com/auth/youtube.readonly";
     private const string TokenUrl = "https://oauth2.googleapis.com/token";
     private sealed record Grant(string Client, string Secret, string Refresh);
-    private readonly ILibraryStore _store;
+    private readonly StoredAuthorization _store;
+    private readonly object _gate = new();
+    private readonly SemaphoreSlim _serial = new(1, 1);
+    private CancellationTokenSource _account = new();
     private readonly Func<string, CancellationToken, Task> _play;
     private readonly HttpClient _http;
     private readonly Action<Uri> _browser;
     private Grant? _grant;
     private string? _access;
     private DateTimeOffset _until;
-    private int _generation;
     private bool _disposed;
 
     internal GooglePlaylists(ILibraryStore store, Func<string, CancellationToken, Task> play,
         HttpClient? http = null, Action<Uri>? browser = null)
     {
-        _store = store;
+        _store = new(store, Key);
         _play = play;
         _browser = browser ?? DesktopLogin.OpenBrowser;
         _http = http ?? new HttpClient(new HttpClientHandler { AllowAutoRedirect = false, UseCookies = false })
@@ -40,31 +42,43 @@ internal sealed class GooglePlaylists : IDisposable
         };
         try
         {
-            if (store.Read(Key) is { } json && JsonSerializer.Deserialize<Grant>(json) is { } grant &&
+            if (_store.Load() is { } json && JsonSerializer.Deserialize<Grant>(json) is { } grant &&
                 ClientValid(grant.Client) && !string.IsNullOrWhiteSpace(grant.Secret) &&
                 !string.IsNullOrWhiteSpace(grant.Refresh)) _grant = grant;
         }
         catch (JsonException) { }
     }
 
-    public bool Connected => !_disposed && _grant != null;
-    public void Disconnect()
-    {
-        Clear();
-        _store.Write(Key, null);
-    }
+    public bool Connected { get { lock (_gate) return _grant != null; } }
+    internal CancellationToken Authorization { get { lock (_gate) return _account.Token; } }
+    internal RemovalState Removal { get { lock (_gate) return _store.Removal; } }
+    public void Disconnect() => Clear();
 
-    private void Clear()
+    private void Clear(CancellationToken? expected = null, bool dispose = false)
     {
-        ++_generation;
-        _grant = null;
-        _access = null;
+        CancellationTokenSource? old = null;
+        try
+        {
+            lock (_gate)
+            {
+                if (_disposed || expected != null && expected != _account.Token) return;
+                _disposed = dispose;
+                _grant = null;
+                _access = null;
+                old = _account;
+                if (!dispose)
+                {
+                    _account = new();
+                    _store.Remove();
+                }
+            }
+        }
+        finally { old?.Cancel(); }
     }
 
     public void Dispose()
     {
-        _disposed = true;
-        Clear();
+        Clear(dispose: true);
         _http.Dispose();
     }
 
@@ -81,16 +95,17 @@ internal sealed class GooglePlaylists : IDisposable
     private static string? Text(JsonElement item, string name) =>
         Field(item, name) is { ValueKind: JsonValueKind.String } child ? child.GetString() : null;
 
-    private void Check(int generation, CancellationToken ct)
+    private void Check(CancellationToken owner, CancellationToken ct)
     {
+        lock (_gate)
+            if (_disposed || owner != _account.Token) throw new LibraryException("STALE_MEDIA");
         ct.ThrowIfCancellationRequested();
-        if (_disposed || generation != _generation) throw new LibraryException("STALE_MEDIA");
     }
 
     internal async Task ConnectAsync(byte[] desktopJson, CancellationToken ct)
     {
-        int generation = ++_generation;
-        Check(generation, ct);
+        var owner = Authorization;
+        Check(owner, ct);
         string? client, secret;
         try
         {
@@ -107,22 +122,24 @@ internal sealed class GooglePlaylists : IDisposable
         }
 
         // Ignore all endpoints in the imported JSON. Only Google's own endpoints are trusted.
-        var body = await DesktopLogin.AuthorizeAsync(client!, _browser, ct, true, Scope);
-        Check(generation, ct);
+        using var scope = CancellationTokenSource.CreateLinkedTokenSource(owner, ct);
+        var body = await DesktopLogin.AuthorizeAsync(client!, _browser, scope.Token, true, Scope);
+        Check(owner, scope.Token);
         body["client_secret"] = secret;
-        await TokenAsync(new Grant(client!, secret, ""), body, generation, ct);
+        await TokenAsync(new Grant(client!, secret, ""), body, owner, scope.Token, login: true);
     }
 
-    private async Task TokenAsync(Grant grant, Dictionary<string, string> body, int generation, CancellationToken ct)
+    private async Task TokenAsync(Grant grant, Dictionary<string, string> body, CancellationToken owner,
+        CancellationToken ct, bool login = false)
     {
         using var content = new FormUrlEncodedContent(body);
         using var response = await _http.PostAsync(TokenUrl, content, ct);
-        Check(generation, ct);
+        Check(owner, ct);
         if (!response.IsSuccessStatusCode)
         {
             if (response.StatusCode is HttpStatusCode.BadRequest or HttpStatusCode.Unauthorized)
             {
-                if (_grant == grant) Disconnect();
+                if (!login) Clear(owner);
                 throw new LibraryException("AUTH_REQUIRED", "Google 授权失效，请在电脑设置里重新导入并授权。");
             }
             throw new LibraryException("OFFLINE");
@@ -136,21 +153,42 @@ internal sealed class GooglePlaylists : IDisposable
         var expiry = Field(root, "expires_in");
         int ttl = expiry.ValueKind == JsonValueKind.Number && expiry.TryGetInt32(out var seconds)
             ? Math.Clamp(seconds, 60, 86400) : 3600;
-        Check(generation, ct);
         var updated = grant with { Refresh = refresh };
-        if (_grant != updated) _store.Write(Key, JsonSerializer.Serialize(updated));
-        _grant = updated;
-        _access = access;
-        _until = DateTimeOffset.UtcNow.AddSeconds(ttl - 45);
+        CancellationTokenSource? previous = null;
+        lock (_gate)
+        {
+            Check(owner, ct);
+            if (_grant != updated) _store.Save(JsonSerializer.Serialize(updated));
+            if (login)
+            {
+                previous = _account;
+                _account = new();
+            }
+            _grant = updated;
+            _access = access;
+            _until = DateTimeOffset.UtcNow.AddSeconds(ttl - 45);
+        }
+        previous?.Cancel();
     }
 
-    internal Task<LibraryPage> PlaylistsAsync(CancellationToken ct) => PageAsync(null, null, _generation, ct);
+    internal Task<LibraryPage> PlaylistsAsync(CancellationToken ct) => PageAsync(null, null, Authorization, ct);
 
-    private async Task<LibraryPage> PageAsync(string? playlist, string? page, int generation, CancellationToken ct)
+    private async Task<LibraryPage> PageAsync(string? playlist, string? page, CancellationToken owner, CancellationToken ct)
     {
-        Check(generation, ct);
-        var grant = _grant ?? throw new LibraryException("AUTH_REQUIRED",
-            "请在电脑的 SoundLink 设置中连接 Google 自建歌单。读取当前队列只需桌面插件。");
+        Check(owner, ct);
+        using var scope = CancellationTokenSource.CreateLinkedTokenSource(owner, ct);
+        await _serial.WaitAsync(scope.Token);
+        try
+        {
+            var result = await ReadAsync(playlist, page, owner, scope.Token);
+            Check(owner, scope.Token);
+            return result;
+        }
+        finally { _serial.Release(); }
+    }
+
+    private async Task<LibraryPage> ReadAsync(string? playlist, string? page, CancellationToken owner, CancellationToken ct)
+    {
         string path = playlist == null
             ? "playlists?mine=true&part=snippet,contentDetails&fields=nextPageToken,items(id,snippet(title),contentDetails(itemCount))"
             : "playlistItems?playlistId=" + playlist + "&part=snippet,contentDetails,status&fields=nextPageToken,items(snippet(title,videoOwnerChannelTitle),contentDetails(videoId),status(privacyStatus))";
@@ -158,23 +196,39 @@ internal sealed class GooglePlaylists : IDisposable
         string url = "https://www.googleapis.com/youtube/v3/" + path + "&maxResults=50";
         for (int attempt = 0; attempt < 2; attempt++)
         {
-            if (_access == null || DateTimeOffset.UtcNow >= _until)
+            string? access;
+            Grant grant;
+            lock (_gate)
+            {
+                Check(owner, ct);
+                grant = _grant ?? throw new LibraryException("AUTH_REQUIRED",
+                    "请在电脑的 SoundLink 设置中连接 Google 自建歌单。读取当前队列只需桌面插件。");
+                access = DateTimeOffset.UtcNow < _until ? _access : null;
+            }
+            if (access == null)
             {
                 await TokenAsync(grant, new()
                 {
                     ["client_id"] = grant.Client, ["client_secret"] = grant.Secret,
                     ["refresh_token"] = grant.Refresh, ["grant_type"] = "refresh_token"
-                }, generation, ct);
-                grant = _grant!;
+                }, owner, ct);
+                lock (_gate)
+                {
+                    Check(owner, ct);
+                    access = _access;
+                }
             }
-            Check(generation, ct);
             using var request = new HttpRequestMessage(HttpMethod.Get, url);
-            request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", _access);
+            request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", access);
             using var response = await _http.SendAsync(request, ct);
-            Check(generation, ct);
+            Check(owner, ct);
             if (response.StatusCode == HttpStatusCode.Unauthorized)
             {
-                _access = null;
+                lock (_gate)
+                {
+                    Check(owner, ct);
+                    _access = null;
+                }
                 continue;
             }
             if (response.StatusCode == HttpStatusCode.TooManyRequests) throw new LibraryException("RATE_LIMIT");
@@ -197,28 +251,31 @@ internal sealed class GooglePlaylists : IDisposable
                     if (!IdValid(id)) continue;
                     string count = Field(details, "itemCount") is { ValueKind: JsonValueKind.Number } size
                         ? size.GetInt32() + " 项" : "YouTube";
-                    rows.Add(new(title, count, Open: token => PageAsync(id, null, generation, token)));
+                    rows.Add(new(title, count, Open: token => PageAsync(id, null, owner, token)));
                 }
                 else
                 {
                     var video = Text(details, "videoId");
-                    var owner = Text(snippet, "videoOwnerChannelTitle");
+                    var channel = Text(snippet, "videoOwnerChannelTitle");
                     bool playable = video?.Length == 11 && IdValid(video) &&
-                        !(owner == null && Text(Field(item, "status"), "privacyStatus") == "private") &&
+                        !(channel == null && Text(Field(item, "status"), "privacyStatus") == "private") &&
                         title is not ("Deleted video" or "Private video");
-                    rows.Add(new(title, playable ? owner : "不可用", Play: !playable ? null : token =>
+                    rows.Add(new(title, playable ? channel : "不可用", Play: !playable ? null : async token =>
                     {
-                        Check(generation, token);
-                        return _play(video!, token);
+                        Check(owner, token);
+                        using var scope = CancellationTokenSource.CreateLinkedTokenSource(owner, token);
+                        await _play(video!, scope.Token);
+                        Check(owner, scope.Token);
                     }));
                 }
             }
             var next = Text(doc.RootElement, "nextPageToken");
             return new(rows, next is { Length: > 0 and < 4096 } && next != page
-                ? token => PageAsync(playlist, next, generation, token) : null,
+                ? token => PageAsync(playlist, next, owner, token) : null,
                 playlist == null ? "仅显示本频道自建歌单，含 YouTube 和 YouTube Music。" :
                 "点歌通过电脑端插件播放单曲。部分视频在 YouTube Music 不可用。");
         }
+        Clear(owner);
         throw new LibraryException("AUTH_REQUIRED", "Google 授权失效，请在电脑端重新连接。");
     }
 }

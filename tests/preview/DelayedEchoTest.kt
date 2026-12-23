@@ -91,12 +91,70 @@ class OutputGestureTest {
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34], qualifiers = "zh-rCN-w390dp-h840dp-port-mdpi")
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
+class TransportGestureTest {
+    @Test fun allThreeButtonsRespectPressCancelAndPendingSource() {
+        val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
+        val activity = controller.get()
+        val source = requireNotNull(parseState(JSONObject("""
+            {"epoch":"e","seq":1,"selected":"x","sources":[{"id":"x","app":"Test",
+            "playback":"paused","canPlay":true,"canPause":true,"canNext":true,"canPrevious":true}]}
+        """)).current)
+        val playing = mutableStateOf(false)
+        val locked = mutableStateOf(false)
+        val commands = mutableListOf<String>()
+        var cx = 0f
+        var cy = 0f
+        activity.setContent {
+            MaterialTheme {
+                Box(Modifier.fillMaxSize().onGloballyPositioned {
+                    val center = it.boundsInWindow().center
+                    cx = center.x
+                    cy = center.y
+                }, contentAlignment = Alignment.Center) {
+                    Transport(source.copy(playing = playing.value), { _, action -> commands.add(action) },
+                        compact = false, locked = locked.value)
+                }
+            }
+        }
+        fun waitMs(ms: Long) = shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(ms))
+        fun press(offset: Int, cancel: Boolean = false) {
+            val start = SystemClock.uptimeMillis()
+            for (action in listOf(MotionEvent.ACTION_DOWN,
+                if (cancel) MotionEvent.ACTION_CANCEL else MotionEvent.ACTION_UP)) {
+                val e = MotionEvent.obtain(start, SystemClock.uptimeMillis(), action, cx + offset, cy, 0)
+                e.source = InputDevice.SOURCE_TOUCHSCREEN
+                activity.dispatchTouchEvent(e)
+                e.recycle()
+                waitMs(135)
+            }
+        }
+        waitMs(620)
+        val positions = listOf(-94, 0, 94)
+        for (x in positions) press(x, cancel = true)
+        assertEquals(emptyList<String>(), commands)
+        for (x in positions) press(x)
+        assertEquals(listOf("previous", "play", "next"), commands)
+        playing.value = true
+        waitMs(320)
+        press(0)
+        locked.value = true
+        waitMs(200)
+        for (x in positions) press(x)
+        assertEquals(listOf("previous", "play", "next", "pause"), commands)
+        controller.pause().stop().destroy()
+    }
+}
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [34], qualifiers = "zh-rCN-w390dp-h840dp-port-mdpi")
+@GraphicsMode(GraphicsMode.Mode.NATIVE)
 class DelayedEchoTest {
     @Test fun rapid_return_to_previous_source_survives_delayed_acknowledgement() {
         val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
         val activity = controller.get()
         val requests = mutableListOf<String>()
         val selected = mutableStateOf("x")
+        val pending = mutableStateOf<String?>(null)
         val state = parseState(JSONObject("""
             {"v":1,"type":"state","epoch":"e","seq":2,"selected":"x",
              "sources":[{"id":"x","app":"Chrome"},{"id":"y","app":"Spotify"},{"id":"z","app":"Edge"}],
@@ -105,7 +163,8 @@ class DelayedEchoTest {
         activity.setContent {
             MaterialTheme {
                 Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                    SourceDial(state.sources, selected.value) {
+                    SourceDial(state.sources, selected.value, pending.value) {
+                        pending.value = it
                         requests.add(it)
                         // No state echo until both gestures have completed.
                     }
@@ -136,6 +195,7 @@ class DelayedEchoTest {
         selected.value = "y" // late confirmation for the previous request
         waitMs(200)
         selected.value = "x"
+        pending.value = null
         waitMs(500)
         assertEquals(listOf("y", "x"), requests)
         controller.pause().stop().destroy()

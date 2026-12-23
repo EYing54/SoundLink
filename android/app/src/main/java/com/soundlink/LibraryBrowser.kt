@@ -33,6 +33,7 @@ internal class LibraryBrowser(
     private var request: Request? = null
     private var timer: Job? = null
     private var parent: LibraryPage? = null
+    private var queueMediaId: String? = null
 
     var page by mutableStateOf(LibraryPage())
         private set
@@ -56,6 +57,22 @@ internal class LibraryBrowser(
         refresh()
     }
 
+    /** Only a visible queue follows track changes. Playing already has its own delayed refresh. */
+    fun mediaChanged(source: Source) {
+        val selected = owner ?: return
+        if (page.view != LibraryView.Queue || page.loading == LibraryAction.Play ||
+            !belongsTo(source) || selection() != selected || media()?.current?.mediaId != source.mediaId ||
+            queueMediaId == source.mediaId) return
+        // Drop stale tickets immediately, but collapse successive metadata changes into one read.
+        cancel()
+        queueMediaId = source.mediaId
+        page = LibraryPage(loading = LibraryAction.Queue)
+        timer = scope.launch {
+            delay(650L)
+            if (owner == selected && selection() == selected) fetch(LibraryAction.Queue)
+        }
+    }
+
     private fun cancel() {
         timer?.cancel()
         timer = null
@@ -65,6 +82,7 @@ internal class LibraryBrowser(
     fun close() {
         cancel()
         owner = null
+        queueMediaId = null
         parent = null
         page = LibraryPage()
     }
@@ -119,6 +137,7 @@ internal class LibraryBrowser(
             return
         }
         val pending = Request(msg.getString("id"), action)
+        if (action == LibraryAction.Queue) queueMediaId = media()?.current?.mediaId
         request = pending
         page = page.copy(loading = action, error = null)
         timer = scope.launch {

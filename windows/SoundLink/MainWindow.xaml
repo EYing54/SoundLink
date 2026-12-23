@@ -176,7 +176,7 @@
                             <UniformGrid x:Name="Swatches" Columns="3" Margin="0,7,0,5"/>
                         </StackPanel>
                     </Border>
-                    <TextBlock Text="SoundLink   ·   0.4.0" HorizontalAlignment="Center" FontSize="12" Foreground="{DynamicResource Muted}" Margin="0,18,0,10"/>
+                    <TextBlock Text="SoundLink   ·   0.4.1" HorizontalAlignment="Center" FontSize="12" Foreground="{DynamicResource Muted}" Margin="0,18,0,10"/>
                 </StackPanel>
             </ScrollViewer>
         </Grid>

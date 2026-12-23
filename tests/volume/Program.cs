@@ -40,7 +40,6 @@ Check("Change between polling and commit", await DragEnded(engine.State, 90) == 
     SystemVolume.Current.Percent == 20 && SystemVolume.Writes == 1);
 Check("Returning to original speaker cannot resurrect old gesture",
     await DragEnded(initial, 80) == "STALE_VOLUME" && SystemVolume.Writes == 1);
-Console.WriteLine($"Passed {passed} volume integration checks.");
 
 // With no system media sessions, a phone can select the PC's local queue
 // without starting playback and then explicitly play an advertised item.
@@ -54,10 +53,10 @@ try
     await local.StartAsync();
     var api = new Protocol(() => local.State, local.GetArt, local.ExecuteAsync);
     string id = local.State.Launchers.Single().Id;
-    async Task<string> Run(string action, string? mediaId = null)
+    async Task<string> Run(string action, string? mediaId = null, string? target = null)
     {
         var json = JsonSerializer.Serialize(new { v = 1, type = "command", epoch = local.State.Epoch,
-            action, id = Guid.NewGuid(), target = id, mode = action == "selectSource" ? "selectOnly" : null, mediaId });
+            action, id = Guid.NewGuid(), target = target ?? id, mode = action == "selectSource" ? "selectOnly" : null, mediaId });
         using var result = JsonDocument.Parse(await api.HandleAsync(json));
         return result.RootElement.GetProperty("code").GetString()!;
     }
@@ -68,5 +67,20 @@ try
     Check("Requested queue entry is selected and playing",
         await Run("playQueue", queue[1].Id) == "OK" && local.State.Sources.Single().Queue[1].Current &&
         local.State.Sources.Single().Playback == "playing");
+    string? media = local.State.Sources.Single().MediaId;
+    File.WriteAllBytes(Path.Combine(folder.FullName, "03.mp3"), [3]);
+    Check("Selecting local again refreshes the queue without starting over",
+        await Run("selectSource") == "OK" && local.State.Sources.Single() is
+            { Playback: "playing", Queue.Count: 3 } playing && playing.MediaId == media);
+    var manager = Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager.Latest;
+    manager.SetSession("external");
+    Check("Paused local queue stays available while another source is selected",
+        await Run("pause", media) == "OK" && await Run("selectSource", target: "external") == "OK" &&
+        local.State.Selected == "external" && local.State.Sources.Single(s => s.Id == id).Playback == "paused");
+    manager.SetSession(null);
+    Check("Last external session closing publishes a controllable local queue",
+        local.State.Selected == id && local.State.Sources.Single().MediaId == media &&
+        await Run("next", media) == "OK" && local.State.Sources.Single().Queue[2].Current);
 }
 finally { folder.Delete(recursive: true); }
+Console.WriteLine($"Passed {passed} media engine integration checks.");

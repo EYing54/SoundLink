@@ -7,7 +7,7 @@ from tempfile import TemporaryDirectory
 from zipfile import ZipFile, ZIP_DEFLATED
 
 root = Path(__file__).resolve().parent.parent
-version = '0.4.0'
+version = '0.4.1'
 dist = root / 'dist' / version
 windows = 'SoundLink-Windows-x64'
 app = dist / windows
@@ -31,7 +31,7 @@ with ZipFile(apk) as z:
         raise SystemExit('Android LICENSE outdated. Build the APK again.')
 
 def put(z, f, name):
-    if (f.is_symlink() or f.suffix.lower() in protected | {'.dpapi', '.tmp'}
+    if (f.is_symlink() or f.suffix.lower() in protected | {'.dpapi', '.revoked', '.tmp'}
             or f.name.lower().startswith('client_secret') or f.name.lower() in {'credentials.json', 'tokens.json'}):
         raise SystemExit(f'Unexpected file: {f}')
     z.write(f, name)

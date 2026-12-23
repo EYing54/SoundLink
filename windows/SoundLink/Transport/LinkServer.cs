@@ -22,6 +22,7 @@ public sealed class LinkServer : IAsyncDisposable
     private readonly bool _loopbackOnly;
     private readonly object _gate = new();
     private readonly HashSet<Peer> _online = [];
+    private const int MaxLibraryReadsPerPeer = 4;
     private readonly SemaphoreSlim _lifecycle = new(1, 1);
     private readonly ServiceAdvertisement _advertisement = new();
     private WebApplication? _app;
@@ -283,6 +284,7 @@ public sealed class LinkServer : IAsyncDisposable
         using var session = CancellationTokenSource.CreateLinkedTokenSource(context.RequestAborted);
         var peer = new Peer(webSocket, session);
         var abort = session.Token;
+        var queries = new List<Task>(MaxLibraryReadsPerPeer);
         try
         {
             string phone;
@@ -328,6 +330,18 @@ public sealed class LinkServer : IAsyncDisposable
                     break;
                 }
                 if (OnMessage is not { } handler) continue;
+                if (Protocol.GetLibraryRead(json) is { } query)
+                {
+                    // The handler posts to the dispatcher before yielding. Let
+                    // the receive loop continue while a provider is waiting on
+                    // HTTP. Commands and library play stay on the ordered path.
+                    queries.RemoveAll(task => task.IsCompleted);
+                    if (queries.Count >= MaxLibraryReadsPerPeer)
+                        await peer.SendAsync(query.RateLimited(), abort);
+                    else
+                        queries.Add(ReplyToQueryAsync(peer, handler, json, abort));
+                    continue;
+                }
                 var reply = await handler(json, abort);
                 if ((Envelope(json, "command") && Envelope(reply, "result", success: true)) ||
                     Envelope(reply, "library", success: true, action: "play"))
@@ -354,6 +368,27 @@ public sealed class LinkServer : IAsyncDisposable
             bool removed;
             lock (_gate) removed = _online.Remove(peer);
             if (removed) ClientsChanged?.Invoke();
+            await Task.WhenAll(queries);
+        }
+    }
+
+    private async Task ReplyToQueryAsync(Peer peer, Func<string, CancellationToken, Task<string>> handler,
+        string message, CancellationToken session)
+    {
+        try
+        {
+            // Tickets are scoped to this exact session token. The router
+            // cancels superseded reads separately from the socket lifetime.
+            string reply = await handler(message, session);
+            if (string.IsNullOrEmpty(reply) || session.IsCancellationRequested) return;
+            lock (_gate) { if (!_online.Contains(peer)) return; }
+            await peer.SendAsync(reply, session);
+        }
+        catch (OperationCanceledException) when (session.IsCancellationRequested) { }
+        catch (Exception)
+        {
+            // A failed write must wake the pending receive on just this peer.
+            peer.Abort();
         }
     }
 

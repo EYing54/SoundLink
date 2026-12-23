@@ -77,6 +77,42 @@ internal readonly record struct TimelineSample(
     public MediaTimeline? Bounds => MediaTimeline.Read(Start, End, Position, Min, Max, 0, 0, false);
 }
 
+// Chrome can acknowledge a request without the page applying it. Check a
+// fresh native position against both the requested jump and the position
+// normal playback would have reached. Never confirm from UI interpolation.
+internal readonly record struct BrowserSeekAttempt(TimelineSample Before, long ShownMs,
+    long TargetMs, double Rate, DateTimeOffset Sent)
+{
+    public bool Confirmed(TimelineSample sample, long elapsedMs)
+    {
+        if (sample.Start != Before.Start || sample.Bounds is not { } bounds) return false;
+        if (sample.Position == Before.Position &&
+            (sample.Updated <= Before.Updated || sample.Updated <= DateTimeOffset.UnixEpoch)) return false;
+        double elapsed = elapsedMs;
+        if (sample.Updated > DateTimeOffset.UnixEpoch)
+        {
+            if (sample.Updated < Before.Updated) return false;
+            elapsed = Math.Clamp((sample.Updated - Sent).TotalMilliseconds, 0, elapsedMs);
+        }
+        double advance = elapsed * Rate;
+        double normal = Math.Clamp(ShownMs + advance, 0, bounds.DurationMs);
+        // A page can report the exact target or the position after playing
+        // for part of the round trip. Allow small timestamp rounding errors.
+        double nearest = Math.Clamp(bounds.PositionMs, TargetMs + Math.Min(0, advance),
+            TargetMs + Math.Max(0, advance));
+        double error = Math.Abs(bounds.PositionMs - nearest);
+        return error <= 500 && error + 100 < Math.Abs(bounds.PositionMs - normal);
+    }
+}
+
+internal sealed class BrowserSeekCooldown
+{
+    private string? _media;
+    private long _until;
+    public bool Blocked(string media, long now) => _media == media && now < _until;
+    public void Reject(string media, long now) => (_media, _until) = (media, now + 5000);
+}
+
 // Providers may report a position only at track start and after seeking.
 // Wall time calibrates a new provider sample once. Between samples, accumulate
 // only the intervals actually played, using the rate in effect in each interval.

@@ -8,6 +8,7 @@
   <ItemGroup>
     <FrameworkReference Include="Microsoft.AspNetCore.App" />
     <Compile Include="../../windows/SoundLink/Providers/Contract.cs" Link="Contract.cs" />
+    <Compile Include="../../windows/SoundLink/Providers/StoredAuthorization.cs" />
     <Compile Include="../../windows/SoundLink/Providers/DesktopLogin.cs" Link="DesktopLogin.cs" />
     <Compile Include="../../windows/SoundLink/Providers/Spotify*.cs" />
   </ItemGroup>

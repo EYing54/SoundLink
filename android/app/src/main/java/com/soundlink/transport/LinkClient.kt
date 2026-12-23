@@ -6,6 +6,14 @@ import android.os.Looper
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import androidx.core.content.edit
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.job
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
 import java.security.KeyPair
 import java.security.KeyPairGenerator
@@ -13,8 +21,6 @@ import java.security.KeyStore
 import java.security.PrivateKey
 import java.security.spec.ECGenParameterSpec
 import java.util.concurrent.Executors
-import java.util.concurrent.CompletableFuture
-import java.util.concurrent.TimeUnit
 
 // Public methods and callbacks run on the main thread. Keystore and network work
 // runs off the UI thread. A new connection invalidates all older queued callbacks.
@@ -57,38 +63,56 @@ open class LinkClient(context: Context) {
         }
     }
 
-    fun forget(device: PcDevice, done: (Boolean) -> Unit) {
+    fun forget(device: PcDevice, alternatives: List<PcDevice> = emptyList(), done: (Boolean) -> Unit) {
         val id = device.id
         if (!isPaired(id)) return done(false)
+        // The last authenticated endpoint may be different from the first DNS-SD address.
+        val routes = (listOfNotNull(device, read(id)) + alternatives)
+            .filter { it.id == id }.distinctBy { it.host to it.port }
         if (connectingId == id) disconnect()
         prefs.edit {
             remove("pc.$id")
             if (prefs.getString("last", null) == id) remove("last")
         }
-        // Use an independent, pinned connection so forgetting a different PC
-        // does not interrupt playback. Never keep a key to retry offline.
-        worker.execute {
-            val completed = CompletableFuture<Boolean>()
-            var request: LinkSocket? = null
-            val acked = try {
-                val key = getKey(id, false)
-                val listener = LinkSocket(device, key, false, onReady = {
-                    if (request?.send("""{"v":1,"type":"unpair"}""") != true) completed.complete(false)
-                }, onText = { text ->
-                    if (runCatching { JSONObject(text).optString("type") }.getOrNull() == "unpaired") completed.complete(true)
-                }, onError = { completed.complete(false) })
-                request = listener
-                listener.start()
-                // Serialize key deletion ahead of any new pairing for this PC.
-                // Only the worker waits, never the Android main thread.
-                completed.get(6, TimeUnit.SECONDS)
-            } catch (_: Exception) {
-                false
+        // Suspend only this PC's work while the pinned connection is in flight.
+        // Both the key and the in-flight map are owned by the identity worker.
+        identity.launch {
+            revoking[id] = coroutineContext.job
+            var acked = false
+            try {
+                acked = withTimeoutOrNull(8_000L) {
+                    routes.any { route ->
+                        val budget = if (route == routes.last()) 6_000L else 2_000L
+                        withTimeoutOrNull(budget) { requestUnpair(route) } == true
+                    }
+                } == true
             } finally {
-                request?.cancel()
                 deleteKey(id)
+                revoking.remove(id)
+                main.post { done(acked) }
             }
-            main.post { done(acked) }
+        }
+    }
+
+    internal open suspend fun requestUnpair(device: PcDevice): Boolean {
+        val completed = CompletableDeferred<Boolean>()
+        var request: LinkSocket? = null
+        return try {
+            val key = getKey(device.id, false)
+            val listener = LinkSocket(device, key, false, onReady = {
+                if (request?.send("""{"v":1,"type":"unpair"}""") != true) completed.complete(false)
+            }, onText = { text ->
+                if (runCatching { JSONObject(text).optString("type") }.getOrNull() == "unpaired") completed.complete(true)
+            }, onError = { completed.complete(false) })
+            request = listener
+            listener.start()
+            completed.await()
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            false
+        } finally {
+            request?.cancel()
         }
     }
 
@@ -103,7 +127,7 @@ open class LinkClient(context: Context) {
         }
     }
 
-    fun send(json: String): Boolean = socket?.send(json) == true
+    open fun send(json: String): Boolean = socket?.send(json) == true
 
     fun providePin(pin: String): Boolean = socket?.providePin(pin) == true
 
@@ -126,26 +150,28 @@ open class LinkClient(context: Context) {
             }
         }
 
-        worker.execute {
-            if (ticket != generation) return@execute
+        identity.launch {
+            if (ticket != generation) return@launch
             if (!pairing && !isPaired(device.id)) {
                 failed("AUTH:请先与这台电脑配对")
-                return@execute
+                return@launch
             }
             val id = try {
                 device.id.ifEmpty { probeCertificate(device) }.also { require(it.matches(fingerprint)) }
             } catch (_: Exception) {
                 failed("无法验证电脑地址，请检查 IP、端口及电脑连接设置")
-                return@execute
+                return@launch
             }
-            if (ticket != generation) return@execute
+            // Never let deletion of an old key race with re-pairing the same PC.
+            revoking[id]?.join()
+            if (ticket != generation) return@launch
             val target = device.copy(id = id)
             if (pairing && !isPaired(id)) candidateKey = id
             val key = try {
                 getKey(id, pairing)
             } catch (_: Exception) {
                 failed(if (!pairing) "AUTH:手机密钥不可用，请重新配对" else "PAIR:无法使用手机的安全密钥")
-                return@execute
+                return@launch
             }
             val link = LinkSocket(target, key, pairing, onReady = {
                 current {
@@ -174,6 +200,8 @@ open class LinkClient(context: Context) {
         private val worker = Executors.newSingleThreadExecutor { task ->
             Thread(task, "soundlink-identity").apply { isDaemon = true }
         }
+        private val identity = CoroutineScope(SupervisorJob() + worker.asCoroutineDispatcher())
+        private val revoking = mutableMapOf<String, Job>()
 
         private fun store() = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
 

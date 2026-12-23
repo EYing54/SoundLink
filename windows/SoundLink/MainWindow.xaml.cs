@@ -47,6 +47,7 @@ public partial class MainWindow : Window
         SpotifyId.Text = _spotify.ClientId ?? "";
         CallbackUrl.Text = SpotifyLogin.RedirectUri;
         YoutubePort.Text = _youtube.Port.ToString();
+        RefreshAccounts();
         _media.Changed += StateUpdated;
         AddHandler(Button.PreviewMouseLeftButtonDownEvent, new MouseButtonEventHandler(PressFeedback), true);
         AddHandler(CheckBox.ClickEvent, new RoutedEventHandler(SwitchFeedback), true);

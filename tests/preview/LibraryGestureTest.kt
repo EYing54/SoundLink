@@ -33,8 +33,19 @@ import java.time.Duration
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34], qualifiers = "zh-rCN-w390dp-h840dp-port-mdpi")
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
-class LibraryGestureTest {
-    @Test fun onlyAnOpenDrawerRequestsTheSelectedLibraryAndUsesOpaqueTickets() {
+class LibraryGestureTest : LibraryFixture() {
+    @Test fun onlyAnOpenDrawerRequestsTheSelectedLibraryAndUsesOpaqueTickets() = exercise(false)
+}
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [34], qualifiers = "zh-rCN-w320dp-h600dp-port-mdpi")
+@GraphicsMode(GraphicsMode.Mode.NATIVE)
+class CompactLibraryTest : LibraryFixture() {
+    @Test fun compactDrawerKeepsSongAndPlaylistActionsAccessible() = exercise(true)
+}
+
+abstract class LibraryFixture {
+    protected fun exercise(compact: Boolean) {
         val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
         val activity = controller.get()
         val root = activity.window.decorView.rootView
@@ -78,7 +89,9 @@ class LibraryGestureTest {
         activity.setContent {
             MaterialTheme {
                 BoxWithConstraints(Modifier.fillMaxSize().onGloballyPositioned { bounds = it.boundsInWindow() }) {
-                    PlaylistDrawer(true, 280.dp, maxHeight, media.value.current, { _, _ -> error("local command") }, library) {
+                    val width = if (compact) drawerWidth(173.dp, maxWidth) else 280.dp
+                    if (compact) check(width >= 280.dp && width < maxWidth)
+                    PlaylistDrawer(true, width, maxHeight, media.value.current, { _, _ -> error("local command") }, library) {
                         Box(Modifier.fillMaxSize())
                     }
                 }
@@ -110,12 +123,15 @@ class LibraryGestureTest {
             val canvas = Canvas(bitmap)
             canvas.translate(155f - center, 12f - top)
             root.draw(canvas)
-            File(requireNotNull(System.getProperty("preview.out")), "library-$name.png").outputStream().use {
+            val prefix = if (compact) "library-compact" else "library"
+            File(requireNotNull(System.getProperty("preview.out")), "$prefix-$name.png").outputStream().use {
                 check(bitmap.compress(Bitmap.CompressFormat.PNG, 100, it))
             }
         }
         assertTrue(requests.isEmpty())
         gesture(bounds.center.y, to = bounds.top + 60)
+        assertTrue(requests.isEmpty())
+        gesture(bounds.bottom - 47, to = bounds.top + 60)
         assertEquals("queue", requests.single().getString("action"))
         capture("queue")
         media.value = media.value.copy(seq = 3)
@@ -154,12 +170,12 @@ class LibraryGestureTest {
         val before = requests.size
         gesture(controls, center + 116)
         assertEquals(before + 1, requests.size)
-        gesture(top + 16)
+        gesture(top + 12, to = bounds.bottom - 25)
         assertNull(library.page.error)
         val count = requests.size
         media.value = media.value.copy(selected = "web")
         waitMs(400)
-        gesture(bounds.bottom - 28)
+        gesture(bounds.bottom - 47, to = bounds.top + 60)
         assertEquals(count, requests.size)
         controller.pause().stop().destroy()
         scope.cancel()

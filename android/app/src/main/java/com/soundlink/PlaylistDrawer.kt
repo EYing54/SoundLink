@@ -1,7 +1,13 @@
 package com.soundlink
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.animate
+import androidx.compose.animation.core.spring
+import androidx.compose.ui.semantics.collapse
+import androidx.compose.ui.semantics.expand
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -28,10 +34,6 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
-import androidx.compose.ui.input.nestedscroll.NestedScrollSource
-import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.LiveRegionMode
@@ -42,7 +44,6 @@ import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
-import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
@@ -51,20 +52,20 @@ import kotlinx.coroutines.launch
 internal val DrawerPeek = 48.dp
 internal val DrawerMargin = 10.dp
 
-// The handle and the rest of the player share a single offset. A long page or queue
-// gets first use of a vertical drag and passes only the unused part at its edge here.
+// Only the small central grip owns vertical drags. A page or list never
+// hands an unconsumed gesture over to the drawer.
 @Stable
 private class DrawerMotion(
     private val scope: CoroutineScope,
     private val range: Float,
     private val flingSpeed: Float
-) : NestedScrollConnection {
+) {
     var fraction by mutableFloatStateOf(0f)
         private set
     var opened by mutableStateOf(false)
         private set
     private var animation: Job? = null
-    private var fromScroll = false
+    val bounce = Animatable(1f)
     private var startedOpen = false
 
     fun begin() {
@@ -88,40 +89,35 @@ private class DrawerMotion(
 
     fun settle(open: Boolean) {
         animation?.cancel()
-        fromScroll = false
-        if (open || fraction == 0f) opened = open
         val target = if (open) 1f else 0f
-        if (fraction == target) return
+        if (open || fraction == 0f) opened = open
         animation = scope.launch {
-            animate(fraction, target, animationSpec = tween(245)) { value, _ -> fraction = value }
+            bounce.snapTo(1f)
+            if (fraction != target) {
+                animate(fraction, target, animationSpec = tween(225)) { value, _ -> fraction = value }
+            }
             opened = open
+            if (open) {
+                bounce.animateTo(1.13f, tween(75))
+                bounce.animateTo(1f, spring(dampingRatio = .42f, stiffness = 540f))
+            }
         }
     }
 
-    override fun onPostScroll(consumed: Offset, available: Offset, source: NestedScrollSource): Offset {
-        val dy = available.y
-        if (source != NestedScrollSource.UserInput || dy == 0f || (dy > 0 && fraction == 0f)
-            || (dy < 0 && fraction == 1f)) return Offset.Zero
-        if (!fromScroll) {
-            fromScroll = true
-            begin()
-        }
-        val old = fraction
-        drag(dy)
-        return Offset(0f, (old - fraction) * range)
-    }
+    fun dispose() { animation?.cancel() }
+}
 
-    override suspend fun onPreFling(available: Velocity): Velocity {
-        if (!fromScroll) return Velocity.Zero
-        release(available.y)
-        return Velocity(0f, available.y)
-    }
+internal fun drawerWidth(cover: Dp, viewportWidth: Dp): Dp {
+    val cap = (viewportWidth - if (viewportWidth < 360.dp) 28.dp else 36.dp).coerceAtLeast(1.dp)
+    // Leave room for the title, artist and action on shorter phones.
+    return minOf(cap, maxOf(cover + 38.dp, minOf(302.dp, cap)))
 }
 
 @Composable
 internal fun PlaylistDrawer(
     enabled: Boolean, edge: Dp, viewport: Dp, source: Source?,
     onPlay: (Source, QueueItem) -> Unit, library: LibraryBrowser? = null,
+    onRefresh: (() -> Unit)? = null, refreshing: Boolean = false,
     content: @Composable () -> Unit
 ) {
     val scope = rememberCoroutineScope()
@@ -130,6 +126,7 @@ internal fun PlaylistDrawer(
     val motion = remember(scope, enabled, range, density) {
         with(density) { DrawerMotion(scope, range.toPx(), 440.dp.toPx()) }
     }
+    DisposableEffect(motion) { onDispose { motion.dispose() } }
     val fraction = motion.fraction
     val expanded = fraction > .5f
     val provider = source?.libraryName
@@ -138,13 +135,12 @@ internal fun PlaylistDrawer(
         if (motion.opened && source != null && provider != null) library?.show(source)
         onDispose { library?.close() }
     }
+    LaunchedEffect(motion.opened, source?.id, source?.mediaId, provider) {
+        if (motion.opened && source != null && provider != null) library?.mediaChanged(source)
+    }
     val dragState = rememberDraggableState { motion.drag(it) }
     val c = MaterialTheme.colorScheme
-    val gesture = if (enabled) Modifier.nestedScroll(motion).draggable(
-        state = dragState, orientation = Orientation.Vertical,
-        onDragStarted = { motion.begin() }, onDragStopped = { motion.release(it) }
-    ) else Modifier
-    Box(Modifier.fillMaxSize().then(gesture), contentAlignment = Alignment.TopCenter) {
+    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
         content()
         if (!enabled) return@Box
         if (fraction > 0f) {
@@ -157,15 +153,9 @@ internal fun PlaylistDrawer(
             shape = RoundedCornerShape(19.dp), color = c.surfaceContainerHigh,
             shadowElevation = 1.dp + 7.dp * fraction) {
             Column {
-                Column(Modifier.fillMaxWidth().height(DrawerPeek)
-                    .semantics { stateDescription = if (expanded) "已展开" else "已收起" }
-                    .clickable(role = Role.Button, onClickLabel = if (expanded) "收起" else "展开") {
-                        motion.settle(!expanded)
-                    }, horizontalAlignment = Alignment.CenterHorizontally) {
-                    Spacer(Modifier.height(7.dp))
-                    Box(Modifier.size(34.dp, 4.dp).background(c.onSurfaceVariant.copy(alpha = .52f), CircleShape))
-                    Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                Box(Modifier.fillMaxWidth().height(DrawerPeek), contentAlignment = Alignment.TopCenter) {
+                    Row(Modifier.align(Alignment.BottomCenter).height(30.dp).padding(horizontal = 38.dp),
+                        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                         Text(if (expanded && provider != null) provider else "播放列表",
                             Modifier.weight(1f, fill = false), style = MaterialTheme.typography.labelLarge,
                             maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -174,11 +164,34 @@ internal fun PlaylistDrawer(
                         Icon(if (expanded) Icons.Rounded.KeyboardArrowDown else Icons.Rounded.KeyboardArrowUp,
                             null, Modifier.size(18.dp), tint = c.onSurfaceVariant)
                     }
+                    // A small touch halo around the visible bar. Taps never open the drawer.
+                    val grip = minOf(edge * .41f, 32.dp + 68.dp * fraction)
+                    Box(Modifier.width(grip + 28.dp).height(if (expanded) 40.dp else 28.dp)
+                        .semantics {
+                            contentDescription = "播放列表拉手"
+                            stateDescription = if (expanded) "已展开" else "已收起"
+                            if (expanded) collapse { motion.settle(false); true }
+                            else expand { motion.settle(true); true }
+                        }
+                        .draggable(dragState, Orientation.Vertical,
+                            onDragStarted = { motion.begin() }, onDragStopped = { motion.release(it) }),
+                        contentAlignment = Alignment.TopCenter) {
+                        Box(Modifier.padding(top = 9.dp).size(grip, 5.dp)
+                            .graphicsLayer { scaleX = motion.bounce.value }
+                            .background(c.onSurfaceVariant.copy(alpha = .54f), CircleShape))
+                    }
+                    if (expanded && onRefresh != null && source?.launcherId == "launch:local") {
+                        IconButton(onClick = onRefresh, enabled = !refreshing,
+                            modifier = Modifier.align(Alignment.CenterEnd).size(44.dp)) {
+                            if (refreshing) CircularProgressIndicator(Modifier.size(17.dp), strokeWidth = 2.dp)
+                            else Icon(Icons.Rounded.Refresh, "刷新本地音乐", Modifier.size(20.dp))
+                        }
+                    }
                 }
                 if (fraction > 0f) key(source?.id) {
                     if (source != null && provider != null && library != null) {
                         if (motion.opened && library.belongsTo(source)) LibraryContents(library, edge)
-                    } else QueueContents(source, onPlay)
+                    } else QueueContents(source, onPlay, refreshing)
                 }
             }
         }
@@ -186,7 +199,7 @@ internal fun PlaylistDrawer(
 }
 
 @Composable
-private fun QueueContents(source: Source?, onPlay: (Source, QueueItem) -> Unit) {
+private fun QueueContents(source: Source?, onPlay: (Source, QueueItem) -> Unit, refreshing: Boolean) {
     val c = MaterialTheme.colorScheme
     val items = source?.queue.orEmpty()
     val current = items.indexOfFirst { it.current }
@@ -210,7 +223,8 @@ private fun QueueContents(source: Source?, onPlay: (Source, QueueItem) -> Unit) 
             }
         } else if (source != null) {
             itemsIndexed(items) { index, item ->
-                QueueRow(item.title, item.artist, index + 1, item.current) { onPlay(source, item) }
+                QueueRow(item.title, item.artist, index + 1, item.current,
+                    onPlay = if (refreshing) null else ({ onPlay(source, item) }))
             }
         }
     }
@@ -300,7 +314,7 @@ private fun LibraryContents(library: LibraryBrowser, edge: Dp) {
             val open = folders && entry.canOpen
             val play = entry.canPlay && page.loading == null
             QueueRow(entry.title, entry.artist, index + 1, entry.current, folders, open,
-                directPlay = if (open && play) ({ library.play(entry) }) else null,
+                narrow = edge < 256.dp, directPlay = if (open && play) ({ library.play(entry) }) else null,
                 onPlay = when {
                     open && page.loading == null -> ({ library.open(entry) })
                     play -> ({ library.play(entry) })
@@ -319,7 +333,7 @@ private fun LibraryContents(library: LibraryBrowser, edge: Dp) {
 @Composable
 private fun QueueRow(
     title: String, artist: String?, number: Int, current: Boolean,
-    playlist: Boolean = false, canOpen: Boolean = false, directPlay: (() -> Unit)? = null,
+    playlist: Boolean = false, canOpen: Boolean = false, narrow: Boolean = false, directPlay: (() -> Unit)? = null,
     onPlay: (() -> Unit)?
 ) {
     val c = MaterialTheme.colorScheme
@@ -328,15 +342,15 @@ private fun QueueRow(
         onClickLabel = if (canOpen) "查看歌单" else "播放", onClick = onPlay)
         else Modifier
     Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(13.dp)).then(active).then(play)
-        .heightIn(min = 50.dp).padding(horizontal = 10.dp, vertical = 8.dp),
+        .heightIn(min = 50.dp).padding(horizontal = if (narrow) 4.dp else 10.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-        Box(Modifier.widthIn(min = 20.dp), contentAlignment = Alignment.Center) {
+        if (!narrow || !playlist) Box(Modifier.widthIn(min = 20.dp), contentAlignment = Alignment.Center) {
             if (playlist) Icon(Icons.AutoMirrored.Rounded.QueueMusic, null, Modifier.size(19.dp), tint = c.primary)
             else if (current) Icon(Icons.Rounded.GraphicEq, "当前曲目", Modifier.size(19.dp), tint = c.primary)
             else Text(number.toString(), style = MaterialTheme.typography.labelSmall, color = c.onSurfaceVariant)
         }
         Column(Modifier.weight(1f)) {
-            Text(title, style = MaterialTheme.typography.bodyMedium, maxLines = 1,
+            Text(title, style = MaterialTheme.typography.bodyMedium, maxLines = if (narrow) 2 else 1,
                 overflow = TextOverflow.Ellipsis, fontWeight = FontWeight.Medium,
                 color = if (current) c.onPrimaryContainer else c.onSurface)
             if (!artist.isNullOrBlank()) Text(artist, style = MaterialTheme.typography.bodySmall,

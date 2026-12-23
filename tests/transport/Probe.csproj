@@ -13,6 +13,7 @@
     <Compile Include="../../windows/SoundLink/Media/MediaState.cs" />
     <Compile Include="../../windows/SoundLink/Media/MediaControl.cs" />
     <Compile Include="../../windows/SoundLink/Providers/Contract.cs" />
+    <Compile Include="../../windows/SoundLink/Providers/StoredAuthorization.cs" />
     <Compile Include="../../windows/SoundLink/Providers/LibraryRouter.cs" />
     <Compile Include="../../windows/SoundLink/Providers/GooglePlaylists.cs" />
     <Compile Include="../../windows/SoundLink/Providers/DesktopLogin.cs" />

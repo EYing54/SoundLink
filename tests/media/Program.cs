@@ -17,6 +17,9 @@ var cases = new (string Name, Func<Task> Test)[]
     ("Launch catalog never dispatches arbitrary targets", TargetValidation),
     ("File queue ignores links, subdirectories, and other file types", MusicFiles),
     ("Local playlist selects, seeks, advances, pauses and restores", PlaylistPlayback),
+    ("A loaded local queue remains controllable after external sessions disappear", PlaylistFallback),
+    ("Rescanning local files preserves playback, identity and position", PlaylistRefresh),
+    ("Refreshing removed tracks never substitutes another song while playing", PlaylistRemoved),
     ("Deleted and replaced files are not playable by an old ID", PlaylistReplacement),
     ("Disconnect during opening cancels playback", PlaylistCancel),
     ("A late auto-advance cannot close newer audio", PlaylistRace),
@@ -42,6 +45,8 @@ var cases = new (string Name, Func<Task> Test)[]
     ("Timeline uses media-relative milliseconds and seek ticks", Timeline),
     ("No timeline, live content and limited seek bounds", SeekBounds),
     ("Only bounded Chrome timelines can try an unadvertised seek", BrowserSeek),
+    ("Chrome seek requires a new position distinct from normal playback", BrowserSeekConfirmation),
+    ("Chrome rejection expires and cannot suppress the next track", BrowserSeekRetry),
     ("Sparse timelines preserve pauses, rate changes and seeks", SparseTimeline),
     ("Sparse timelines advance without a wall-clock timestamp", MissingTimestamp),
     ("Output changes rotate the generation even at equal volume", EndpointChange),
@@ -299,6 +304,103 @@ static async Task PlaylistPlayback()
     Equal(1400L, again.Read().PositionMs);
     files.Audio[^1].Finish();
     Equal("stopped", again.Read().Playback);
+}
+
+static async Task PlaylistFallback()
+{
+    using var files = new MusicDirectory();
+    using var local = files.Player();
+    string id = local.Descriptor.Id;
+    var players = new Dictionary<string, IPlayer> { [id] = local };
+    var control = new MediaControl(players);
+    Task<string> Send(string action, string target, string? media = null) =>
+        control.ExecuteAsync(action, target, media, null, action == "selectSource" ? "selectOnly" : null, default);
+    control.Reconcile(null);
+    Equal(null, control.Selected);
+    Equal("ok", await Send("selectSource", id));
+    Equal("ok", await Send("play", id));
+    Equal("ok", await Send("pause", id));
+    players["ext"] = new FakePlayer("ext", "Spotify", []);
+    Equal("ok", await Send("selectSource", "ext"));
+    players.Remove("ext");
+    control.Reconcile(null);
+    Equal(id, control.Selected);
+    Equal("paused", local.Read().Playback);
+    Equal("ok", await Send("next", id, local.Read().MediaId));
+    Equal("ok", await Send("playQueue", id, local.Read().Queue[0].Id));
+    Equal("ok", await Send("pause", id));
+    players["ext"] = new FakePlayer("ext", "Spotify", []);
+    control.Reconcile(null);
+    Equal("ext", control.Selected);
+}
+
+static async Task PlaylistRefresh()
+{
+    using var files = new MusicDirectory();
+    using var local = files.Player();
+    var scenario = new Scenario();
+    string id = local.Descriptor.Id;
+    scenario.Players[id] = local;
+    Task<string> Refresh() => scenario.Do("selectSource", id, mode: "selectOnly");
+    Equal("ok", await Refresh());
+    Equal("ok", await scenario.Do("play", id));
+    var media = local.Read().MediaId;
+    Equal("ok", await scenario.Do("seek", id, media, 12345));
+    var first = Path.Combine(files.Path, "00.mp3");
+    File.WriteAllText(first, "new");
+    Equal("ok", await Refresh());
+    Equal(3, local.Read().Queue.Count);
+    Equal(true, local.Read().Queue[1].Current);
+    Equal(media, local.Read().MediaId);
+    Equal(12345L, local.Read().PositionMs);
+    Equal("playing", local.Read().Playback);
+    Equal("ok", await scenario.Do("pause", id));
+    File.Delete(first);
+    Equal("ok", await Refresh());
+    Equal(2, local.Read().Queue.Count);
+    Equal(true, local.Read().Queue[0].Current);
+    Equal(media, local.Read().MediaId);
+    Equal(12345L, local.Read().PositionMs);
+    Equal("paused", local.Read().Playback);
+    Equal(1, files.Audio.Count);
+    File.Delete(files.First);
+    File.Delete(files.Second);
+    File.WriteAllText(Path.Combine(files.Path, "C - Three.mp3"), "3");
+    Equal("ok", await Refresh());
+    Equal("stopped", local.Read().Playback);
+    Equal("Three", local.Read().Title);
+    Equal("staleMedia", await scenario.Do("play", id, media));
+    Equal("ok", await scenario.Do("play", id, local.Read().MediaId));
+    Equal("", scenario.Log);
+}
+
+static async Task PlaylistRemoved()
+{
+    using var files = new MusicDirectory();
+    using var local = files.Player();
+    Equal("ok", await local.PrepareAsync(default));
+    Equal(true, await local.SendAsync("play", null, default));
+    var previous = local.Read();
+    File.Delete(files.First);
+    Equal("ok", await local.PrepareAsync(default));
+    Equal(previous.MediaId, local.Read().MediaId);
+    Equal("One", local.Read().Title);
+    Equal("playing", local.Read().Playback);
+    Equal(1, local.Read().Queue.Count);
+    Equal(false, local.Read().Queue[0].Current);
+    Equal(false, await local.PlayItemAsync(previous.Queue[0].Id, default));
+    Equal(1, files.Audio.Count);
+    files.Audio[0].Finish();
+    Equal("Two", local.Read().Title);
+    Equal(true, local.Read().Queue[0].Current);
+    File.Delete(files.Second);
+    Equal("ok", await local.PrepareAsync(default));
+    Equal("playing", local.Read().Playback);
+    Equal(0, local.Read().Queue.Count);
+    files.Audio[1].Finish();
+    Equal("stopped", local.Read().Playback);
+    Equal(null, local.Read().MediaId);
+    Equal(null, local.Read().Title);
 }
 
 static async Task PlaylistReplacement()
@@ -643,6 +745,46 @@ static Task BrowserSeek()
     Equal(true, valid.CanRequestSeek(true, true, true));
     var blank = valid with { MaxMs = 0 };
     Equal(false, blank.CanRequestSeek(false, true, false));
+    return Task.CompletedTask;
+}
+
+static Task BrowserSeekConfirmation()
+{
+    var sent = DateTimeOffset.UnixEpoch.AddDays(3);
+    var before = new TimelineSample(5000, 65000, 15000, 5000, 65000, sent);
+    var attempt = new BrowserSeekAttempt(before, 10000, 11000, 1, sent);
+    // Local interpolation can put an ignored seek within a second of the
+    // requested position. It is not a new sample from the browser.
+    Equal(false, attempt.Confirmed(before, 100));
+    Equal(false, attempt.Confirmed(before with { Updated = sent.AddMilliseconds(100) }, 100));
+    Equal(false, attempt.Confirmed(before with { Position = 15100, Updated = sent.AddMilliseconds(100) }, 100));
+    Equal(false, attempt.Confirmed(before with { Position = 16000, Updated = sent.AddSeconds(1) }, 1000));
+    Equal(false, attempt.Confirmed(before with { Position = 16000, Updated = sent.AddSeconds(-1) }, 100));
+    Equal(false, attempt.Confirmed(before with { Position = 50000, Updated = sent.AddMilliseconds(100) }, 100));
+    Equal(true, attempt.Confirmed(before with { Position = 16000, Updated = sent.AddMilliseconds(100) }, 100));
+    Equal(true, attempt.Confirmed(before with { Position = 16200, Updated = sent.AddMilliseconds(200) }, 250));
+    var paused = attempt with { Rate = 0, TargetMs = 0 };
+    Equal(true, paused.Confirmed(before with { Position = 5000, Updated = sent.AddMilliseconds(800) }, 800));
+    var unstamped = attempt with { Before = before with { Updated = default } };
+    Equal(false, unstamped.Confirmed(unstamped.Before with { Position = 15100 }, 100));
+    Equal(true, unstamped.Confirmed(unstamped.Before with { Position = 16000 }, 100));
+    var sparse = attempt with { Before = before with { Updated = sent.AddSeconds(-25) },
+        ShownMs = 35000, TargetMs = 36000 };
+    Equal(false, sparse.Confirmed(before with { Position = 40100, Updated = sent.AddMilliseconds(100) }, 100));
+    Equal(true, sparse.Confirmed(before with { Position = 41000, Updated = sent.AddMilliseconds(100) }, 100));
+    // Seeking back to the initial anchor can change only the timestamp.
+    Equal(true, (sparse with { TargetMs = 10000 }).Confirmed(before, 100));
+    return Task.CompletedTask;
+}
+
+static Task BrowserSeekRetry()
+{
+    var retry = new BrowserSeekCooldown();
+    Equal(false, retry.Blocked("track", 10));
+    retry.Reject("track", 100);
+    Equal(true, retry.Blocked("track", 500));
+    Equal(false, retry.Blocked("next", 500));
+    Equal(false, retry.Blocked("track", 10100));
     return Task.CompletedTask;
 }
 
