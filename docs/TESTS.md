@@ -1,6 +1,6 @@
-# SoundLink 0.4.1 验证说明
+# SoundLink 验证说明
 
-## 复现
+## 当前源码的测试命令
 
 在隔离的 Linux 构建环境中使用 .NET SDK 10.0.405、JDK 21、Gradle 8.11.1、Android SDK 35、Build Tools 35.0.0 和 NSIS 3.11。构建步骤见 [README](../README.md)。
 
@@ -9,13 +9,13 @@
 | `dotnet run --project tests/media -c Release` | 55 项媒体策略，含切换竞争、常驻音源、文件筛选、队列、恢复、封面、Chrome 时间线和撤销 |
 | `dotnet run --project tests/desktop -c Release` | 23 项桌面策略，含登录启动路径、托盘选项、默认配色、旧版偏好、设备高亮和 PIN 倒计时 |
 | `dotnet run --project tests/volume -c Release` | 12 项引擎集成，含默认输出切换、拒绝失效曲目、播放中刷新和外部会话消失后的本地队列恢复 |
-| `dotnet run --project tests/protocol -c Release` | 23 项协议检查，含消息长度、错误输入、指令去重、图像大小、固定音源和队列标识 |
+| `dotnet run --project tests/protocol -c Release` | 26 项协议检查，含消息长度、错误输入、指令去重、图像大小、本地队列复用和迟到消息 |
 | `dotnet run --project tests/library -c Release` | 88 项 Google 本机回调、只读授权、分页、过期凭据、隐私和列表路由检查 |
 | `dotnet run --project tests/spotify -c Release` | 71 项 Spotify 授权回调、刷新、设备核对、歌单点播、重复歌曲、受限内容和限流检查 |
 | `dotnet run --project tests/youtube -c Release` | 16 项桌面插件授权、队列解析、选曲、插入、撤销和进程归属检查 |
-| `bash tests/transport/run.sh` | 真实 TLS WebSocket 环回、Kotlin 与 C# 协议互通、手机请求配对、双端撤销、两种播放器路由和跨连接隔离 |
-| `cd android && bash gradlew :app:testDebugUnitTest :app:assembleDebug :app:lintDebug` | 15 项 Android 单元测试、调试 APK 和 Lint |
-| `bash tests/preview/run.sh` | 23 项 Android 模拟界面及交互测试。详见[手势测试](../tests/preview/README.md) |
+| `bash tests/transport/run.sh` | 真实 TLS WebSocket 环回、Kotlin 与 C# 协议互通、手机请求配对、双端撤销、播放器路由和新旧客户端同时连接 |
+| `cd android && bash gradlew :app:testDebugUnitTest :app:assembleDebug :app:lintDebug` | 16 项 Android 单元测试、调试 APK 和 Lint |
+| `bash tests/preview/run.sh` | 36 项 Android 模拟界面及交互测试，含音源波形、手动地址、后台恢复及快速同步后的歌单重开。详见[手势测试](../tests/preview/README.md) |
 
 ## 0.4.1 的验证范围
 
@@ -27,6 +27,8 @@
 - 本次没有安装到真实 Android 手机，也没有实际运行 Windows 安装或卸载、修改开机启动、发送系统音量指令或操控用户的播放器。模拟和环回测试无法证明局域网发现、系统解码、真实播放器对进度跳转的响应或应用重启后能否恢复第三方歌单。本次为实现检查和功能回归，未做独立安全审计。
 
 ## 真机复核项目
+
+0.4.2 另需核对手输新地址时复用原配对、电脑撤销授权后重新配对、相同地址换成陌生电脑时需要 PIN。切后台分别等待 5 秒和 20 秒再返回，验证快速同步和超时重连。关闭自动连接后重复操作，确认不会自行重连。让两个音源同时播放后依次暂停，检查每个波形与各自的播放状态一致。
 
 1. 在同一局域网用手机搜索电脑，检查电脑处于托盘状态时的配对弹窗。分别验证过期、拒绝、正确 PIN、重连和任一端取消配对。
 2. 连接两台手机，交替调节音量，确认电脑显示最近发出成功控制指令的设备。验证开机自启动与两个托盘选项的组合。

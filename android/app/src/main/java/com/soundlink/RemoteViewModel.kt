@@ -24,6 +24,7 @@ import org.json.JSONObject
 
 internal enum class Panel { Settings, Devices, Pin }
 internal enum class Connection { Offline, Searching, Pairing, Connecting, Connected }
+private const val BACKGROUND_GRACE_MS = 15_000L
 
 /** A single owner for the socket and all timed retries. The activity can be recreated freely. */
 class RemoteViewModel internal constructor(application: Application, private val client: LinkClient) :
@@ -81,12 +82,16 @@ class RemoteViewModel internal constructor(application: Application, private val
     internal val library = LibraryBrowser(viewModelScope, {
         media.takeIf { visible && connection == Connection.Connected && selection == null }
     }, ::send)
+    internal var drawerSession by mutableIntStateOf(0)
+        private set
     internal var artwork by mutableStateOf<ImageBitmap?>(null)
         private set
 
     private var visible = false
     private var suspendedByUser = false
     private var resumeDevice: PcDevice? = null
+    private var backgroundJob: Job? = null
+    private var backgroundUntil = 0L
     private var round: ConnectionRound? = null
     private var attempt = 0
     private var retryJob: Job? = null
@@ -132,15 +137,10 @@ class RemoteViewModel internal constructor(application: Application, private val
                 round = null
                 stopScan()
                 saved = client.pairedDevices
-                connection = Connection.Connecting
                 pinDevice = null
                 if (panel == Panel.Pin) panel = Panel.Devices
                 connectionError = null
-                if (!client.send(packet("hello").toString())) {
-                    loseConnection("电脑无响应，请检查网络")
-                } else {
-                    setTimeout(12_000L, "获取电脑播放状态超时")
-                }
+                requestSnapshot()
             }
         }
         client.onDisconnected = { message ->
@@ -154,20 +154,52 @@ class RemoteViewModel internal constructor(application: Application, private val
     internal fun onVisible() {
         if (visible) return
         visible = true
+        val reuse = backgroundJob != null && SystemClock.elapsedRealtime() < backgroundUntil
+        backgroundJob?.cancel()
+        backgroundJob = null
         if (panel == Panel.Devices) scan()
         if (panel == Panel.Pin || suspendedByUser) return
-        val target = resumeDevice ?: client.lastDevice.takeIf { options.autoConnect }
+        val target = (resumeDevice ?: client.lastDevice).takeIf { options.autoConnect }
         resumeDevice = null
+        if (reuse && connection == Connection.Connected && target != null && target.id == pc?.id &&
+            client.isPaired(target.id)) {
+            // Background frames were ignored. Require a full snapshot, even
+            // when a paused player has not advanced its sequence number.
+            requestSnapshot()
+            return
+        }
+        if (connection == Connection.Connected) clearSession()
         if (target != null && client.isPaired(target.id)) reconnect(target, immediate = true)
     }
 
     internal fun onHidden() {
         if (!visible) return
         visible = false
-        // Never save or retry a PIN. Auto-connect off also applies after leaving this screen.
-        resumeDevice = pc?.takeIf { options.autoConnect && connection == Connection.Connected && client.isPaired(it.id) }
+        // The library is cleared below. A fast hello can hide the entire
+        // Connecting interval from Compose, so reset the drawer explicitly.
+        drawerSession++
         stopScan()
-        clearSession()
+        // Only keep an authenticated, idle socket. PIN requests, unfinished
+        // connections and sessions with automatic reconnect off end immediately.
+        resumeDevice = pc?.takeIf {
+            options.autoConnect && !suspendedByUser && connection == Connection.Connected && client.isPaired(it.id)
+        }
+        if (resumeDevice == null) return clearSession()
+        clearSelection()
+        library.close()
+        backgroundUntil = SystemClock.elapsedRealtime() + BACKGROUND_GRACE_MS
+        backgroundJob = viewModelScope.launch {
+            delay(BACKGROUND_GRACE_MS)
+            if (!visible) clearSession()
+        }
+    }
+
+    private fun requestSnapshot() {
+        connection = Connection.Connecting
+        setTimeout(if (snapshot == null) 12_000L else 3_000L, "获取电脑播放状态超时")
+        if (!client.send(packet("hello").put("queueRefs", true).toString())) {
+            loseConnection("电脑无响应，请检查网络")
+        }
     }
 
     override fun onCleared() {
@@ -200,7 +232,7 @@ class RemoteViewModel internal constructor(application: Application, private val
         if (value != Panel.Devices) forgetNotice = null
         if (panel == Panel.Pin && value != Panel.Pin) {
             pinDevice = null
-            if (connection == Connection.Pairing) clearSession()
+            if (connection == Connection.Pairing || connection == Connection.Connecting) clearSession()
             if (connection == Connection.Offline) suspendedByUser = true
             connectionError = null
         }
@@ -362,6 +394,12 @@ class RemoteViewModel internal constructor(application: Application, private val
         pinPending = pairing
         setTimeout(12_000L, "连接超时，请检查电脑是否允许手机连接")
         try {
+            if (device.id.isEmpty()) {
+                client.resolveManual(device) { target ->
+                    connect(target, pairing = target.id == needsPairing || !client.isPaired(target.id))
+                }
+                return
+            }
             val alternatives = if (!pairing) emptyList() else nearby.filter {
                 it.id == device.id && (it.host != device.host || it.port != device.port)
             }
@@ -380,6 +418,8 @@ class RemoteViewModel internal constructor(application: Application, private val
     }
 
     private fun clearSession(keepRound: Boolean = false) {
+        backgroundJob?.cancel()
+        backgroundJob = null
         stopPinTimer()
         clearSelection()
         supersededSelections.clear()
@@ -419,7 +459,7 @@ class RemoteViewModel internal constructor(application: Application, private val
         clearSession()
         connectionError = message
         saved = client.pairedDevices
-        if (pairing && old != null) pinDevice = old
+        if (old != null && (pairing || (authorization && panel == Panel.Pin))) pinDevice = old
         if (authorization && old != null) needsPairing = old.id
         if (denied) suspendedByUser = true
         if (authorization && visible && panel == null) open(Panel.Devices)
@@ -439,7 +479,16 @@ class RemoteViewModel internal constructor(application: Application, private val
                 return
             }
             when (input.optString("type")) {
-                "state" -> acceptState(parseState(input))
+                "state" -> {
+                    val syncing = connection == Connection.Connecting
+                    if (syncing && input.opt("reuseLocalQueue") == true) return
+                    snapshot?.let {
+                        if (input.getString("epoch") != it.epoch || input.getLong("seq") < it.seq ||
+                            (!syncing && input.getLong("seq") == it.seq)) return
+                    }
+                    val next = parseUpdate(input, snapshot)
+                    if (next == null) requestSnapshot() else acceptState(next)
+                }
                 "art" -> acceptArtwork(input.optString("artId"), input.opt("data") as? String)
                 "library" -> library.receive(input)
                 "result" -> if (!library.receive(input)) {
@@ -460,20 +509,20 @@ class RemoteViewModel internal constructor(application: Application, private val
     }
 
     private fun acceptState(next: MediaState) {
-        val old = media
-        if (old != null && (old.epoch != next.epoch || old.seq >= next.seq)) return
-        if (old == null) {
+        val first = snapshot == null
+        val syncing = connection == Connection.Connecting
+        if (first || syncing) {
             timeoutJob?.cancel()
             attempt = 0
             connection = Connection.Connected
             connectionError = null
-            if (panel == Panel.Devices || panel == Panel.Pin) open(null)
+            if (first && (panel == Panel.Devices || panel == Panel.Pin)) open(null)
         }
         snapshot = next
         media = next.withPins(pinned)
         finishSelection()
         val id = next.current?.artId
-        if (id != requestedArt) {
+        if (id != requestedArt || (syncing && artwork == null && id != null)) {
             decodeJob?.cancel()
             artwork = null
             requestedArt = id
@@ -528,7 +577,7 @@ class RemoteViewModel internal constructor(application: Application, private val
     }
 
     private fun select(state: MediaState, id: String, selectOnly: Boolean, refresh: Boolean = false) {
-        if (connection != Connection.Connected) return
+        if (!visible || connection != Connection.Connected) return
         val command = commandPacket(state.epoch, "selectSource", id, selectOnly = selectOnly)
         val pending = Selection(command.getString("id"), id, refresh)
         clearSelection()
@@ -587,7 +636,7 @@ class RemoteViewModel internal constructor(application: Application, private val
     }
 
     private fun send(msg: JSONObject) {
-        if (connection != Connection.Connected) return
+        if (!visible || connection != Connection.Connected) return
         if (!client.send(msg.toString())) loseConnection("电脑已断开，请检查网络")
     }
 }

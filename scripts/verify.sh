@@ -7,7 +7,7 @@ if [[ -z "${GRADLE_HOME:-}" ]] && command -v gradle >/dev/null; then
     export GRADLE_HOME="$(dirname "$(dirname "$(realpath "$(command -v gradle)")")")"
 fi
 if [[ -n "${GRADLE_HOME:-}" ]]; then gradle_bin="$GRADLE_HOME/bin/gradle"; else gradle_bin="$PWD/android/gradlew"; fi
-staging="$PWD/dist/0.4.1"
+staging="$PWD/dist/0.4.2"
 mkdir -p "$staging"
 desktop="$staging/SoundLink-Windows-x64"
 dotnet run --project tests/media -c Release
@@ -24,7 +24,7 @@ apk=android/app/build/outputs/apk/debug/app-debug.apk
 "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose "$apk"
 "$ANDROID_HOME/build-tools/35.0.0/zipalign" -c 4 "$apk"
 mkdir -p "$staging/Installers/Android"
-cp "$apk" "$staging/Installers/Android/SoundLink-0.4.1-Android-debug.apk"
+cp "$apk" "$staging/Installers/Android/SoundLink-0.4.2-Android-debug.apk"
 if [[ -n "${GRADLE_HOME:-}" ]]; then export GRADLE_BIN="$gradle_bin"; fi
 bash tests/preview/run.sh "$staging/preview/android"
 printf 'Verified builds in %s\n' "$staging"

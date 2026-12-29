@@ -27,6 +27,30 @@ class PlayerContractTest {
         assertEquals(42, snapshot.volume)
     }
 
+    @Test fun localQueueReuseRequiresAnExplicitFlagAndTheSameSession() {
+        val local = JSONObject(state)
+        val src = local.getJSONArray("sources").getJSONObject(0)
+        src.put("id", "launch:local").put("queue", org.json.JSONArray(
+            """[{"id":"a","title":"A","current":true},{"id":"b","title":"B"}]"""))
+        val original = parseState(local, 100)
+        val queue = original.sources.first().queue
+        val next = local.put("seq", 47).put("volume", 33).put("reuseLocalQueue", true)
+        src.put("queue", org.json.JSONArray())
+        val merged = requireNotNull(parseUpdate(next, original, 200))
+        assertSame(queue, merged.sources.first().queue)
+        assertTrue(merged.sources.first().queue.first().current)
+        assertEquals(33, merged.volume)
+        assertEquals(47L, merged.seq)
+        assertTrue(merged.current!!.queue.isEmpty())
+        assertNull(parseUpdate(next, null, 200))
+        assertNull(parseUpdate(next, original.copy(epoch = "other"), 200))
+        assertNull(parseUpdate(next, original.copy(sources = emptyList()), 200))
+        src.remove("queue")
+        assertSame(queue, parseUpdate(next, original, 200)!!.sources.first().queue)
+        next.remove("reuseLocalQueue")
+        assertTrue(parseUpdate(next, original, 200)!!.sources.first().queue.isEmpty())
+    }
+
     @Test fun unknownFieldsAndUnavailableTimeline() {
         val body = JSONObject(state).put("selected", "s1").put("future", true)
         body.remove("volume")

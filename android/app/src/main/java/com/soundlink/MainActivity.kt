@@ -1,6 +1,5 @@
 package com.soundlink
 
-import android.animation.ValueAnimator
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -15,10 +14,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.lifecycle.ViewModelProvider
@@ -33,22 +29,16 @@ class MainActivity : ComponentActivity() {
         setContent {
             val vm = remote
             SoundLinkTheme(vm.options) {
-                var opening by remember {
-                    mutableStateOf(savedInstanceState == null && ValueAnimator.areAnimatorsEnabled())
-                }
                 val snackbar = remember { SnackbarHostState() }
                 LaunchedEffect(vm) {
                     vm.messages.collectLatest { snackbar.showSnackbar(it) }
                 }
                 Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surface)
                     .windowInsetsPadding(WindowInsets.safeDrawing)) {
-                    if (opening) LaunchMotion { opening = false }
-                    else {
-                        Player(vm)
-                        SnackbarHost(snackbar, Modifier.align(Alignment.BottomCenter))
-                    }
+                    Player(vm)
+                    SnackbarHost(snackbar, Modifier.align(Alignment.BottomCenter))
                 }
-                if (!opening) RemotePanel(vm)
+                RemotePanel(vm)
             }
         }
     }

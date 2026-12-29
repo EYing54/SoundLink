@@ -17,11 +17,27 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
+import org.robolectric.shadows.ShadowChoreographer
 import org.robolectric.shadows.ShadowDialog
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.time.Duration
 import kotlin.random.Random
+
+private val frameInterval = Duration.ofMillis(16)
+
+// A playing source schedules another frame forever. Advance virtual time only
+// when a test asks for it, so draining the main looper can finish.
+internal fun useManualFrameClock() {
+    ShadowChoreographer.setPaused(true)
+    ShadowChoreographer.setFrameDelay(frameInterval)
+}
+
+// A single large time jump can deliver just the first frame of a transition.
+internal fun advanceFrames(count: Int) {
+    val clock = shadowOf(Looper.getMainLooper())
+    repeat(count) { clock.idleFor(frameInterval) }
+}
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34], qualifiers = "zh-rCN-w412dp-h915dp-port-xhdpi")
@@ -55,11 +71,12 @@ open class Preview {
     }
 
     fun render(path: String) {
+        useManualFrameClock()
         val activity = Robolectric.buildActivity(MainActivity::class.java).setup()
         val act = activity.get()
         val vm = ViewModelProvider(act)[RemoteViewModel::class.java]
         val dir = File(requireNotNull(System.getProperty("preview.out")))
-        fun settle() = shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(660))
+        fun settle() = advanceFrames(42)
         fun capture(name: String) {
             settle()
             val root = act.window.decorView.rootView
@@ -71,7 +88,6 @@ open class Preview {
                 check(bitmap.compress(Bitmap.CompressFormat.PNG, 100, it))
             }
         }
-        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(LaunchDurationMs + 300L))
         val pc = PcDevice("Studio PC", "192.168.1.12", 42818, "a".repeat(64))
         vm.fixture("nearby", listOf(pc))
         vm.fixture("discoveryError", null)

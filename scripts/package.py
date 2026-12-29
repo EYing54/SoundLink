@@ -7,7 +7,7 @@ from tempfile import TemporaryDirectory
 from zipfile import ZipFile, ZIP_DEFLATED
 
 root = Path(__file__).resolve().parent.parent
-version = '0.4.1'
+version = '0.4.2'
 dist = root / 'dist' / version
 windows = 'SoundLink-Windows-x64'
 app = dist / windows
@@ -55,7 +55,7 @@ with ZipFile(desktop_zip, 'w', ZIP_DEFLATED, compresslevel=6) as z:
             break
 
 with ZipFile(source_zip, 'w', ZIP_DEFLATED, compresslevel=6) as z:
-    for name in ['.gitignore', '.gitattributes', 'README.md', 'LICENSE', 'android', 'windows', 'docs', 'scripts', 'tests']:
+    for name in ['.gitignore', '.gitattributes', '.github/workflows/release.yml', 'README.md', 'LICENSE', 'android', 'windows', 'docs', 'scripts', 'tests']:
         entry = root / name
         for f in sorted(entry.rglob('*')) if entry.is_dir() else [entry]:
             relative = f.relative_to(root)

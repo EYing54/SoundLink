@@ -1,5 +1,7 @@
 package com.soundlink
 
+import android.graphics.Bitmap
+import android.graphics.Canvas
 import android.os.Looper
 import android.os.SystemClock
 import android.view.MotionEvent
@@ -10,9 +12,13 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.foundation.layout.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.unit.dp
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.lightColorScheme
 import org.json.JSONObject
 import org.junit.Test
 import org.junit.Assert.assertEquals
@@ -28,6 +34,7 @@ import java.time.Duration
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 class DialTapTest {
     @Test fun tapping_a_centered_placeholder_launches_the_only_or_selected_app_once() {
+        useManualFrameClock()
         val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
         val activity = controller.get()
         val state = parseState(JSONObject("""
@@ -70,7 +77,61 @@ class DialTapTest {
         assertEquals(listOf("app", "app", "live"), requests)
         controller.pause().stop().destroy()
     }
+}
 
+// The preview runner forks per class. Pixel assertions need a fresh Compose
+// frame clock, independent of previously dispatched swipe gestures.
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [34], qualifiers = "zh-rCN-w390dp-h840dp-port-mdpi")
+@GraphicsMode(GraphicsMode.Mode.NATIVE)
+class PlayingMarkerTest {
+    @Test fun playing_marker_follows_playback_independently_of_selection() {
+        useManualFrameClock()
+        val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
+        try {
+            val activity = controller.get()
+            val root = activity.window.decorView.rootView
+            val sources = parseState(JSONObject("""
+                {"epoch":"e","seq":1,"selected":"b","sources":[
+                    {"id":"a","app":"YouTube Music 桌面播放器","playback":"playing"},
+                    {"id":"b","app":"I"},{"id":"c","app":"Edge"}]}
+            """)).sources
+            val shown = mutableStateOf(sources)
+            var bounds = Rect.Zero
+            // Use the player width of a 320 dp phone and isolate the theme's primary color.
+            val colors = lightColorScheme(primary = Color.Red, onSurfaceVariant = Color.Black,
+                surfaceContainer = Color.White, primaryContainer = Color.White)
+            activity.setContent {
+                MaterialTheme(colorScheme = colors) {
+                    Box(Modifier.size(284.dp, 66.dp).onGloballyPositioned { bounds = it.boundsInWindow() }) {
+                        SourceDial(shown.value, "b") { error("Playback changes must not select a source") }
+                    }
+                }
+            }
+            fun containsPrimary(columns: IntRange): Boolean {
+                advanceFrames(25)
+                val image = Bitmap.createBitmap(284, 66, Bitmap.Config.ARGB_8888)
+                val canvas = Canvas(image)
+                canvas.translate(-bounds.left, -bounds.top)
+                root.draw(canvas)
+                return columns.any { x -> (22..44).any { y ->
+                    val pixel = image.getPixel(x, y)
+                    android.graphics.Color.red(pixel) - android.graphics.Color.blue(pixel) > 100
+                } }
+            }
+            // The long, unselected name is black. Only its playing indicator is red.
+            assertEquals(true, containsPrimary(0..78))
+            shown.value = sources.map { it.copy(playing = false) }
+            assertEquals(false, containsPrimary(0..78))
+            // In the single-source layout, sample left of the narrow centered glyph.
+            shown.value = listOf(sources[1].copy(playing = true))
+            assertEquals(true, containsPrimary(110..135))
+            shown.value = listOf(sources[1])
+            assertEquals(false, containsPrimary(110..135))
+        } finally {
+            controller.pause().stop().destroy()
+        }
+    }
 }
 
 @RunWith(RobolectricTestRunner::class)
@@ -78,13 +139,15 @@ class DialTapTest {
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 class DialGestureTest {
     @Test fun one_command_per_swipe_and_no_remote_feedback() {
+        useManualFrameClock()
         val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
         val activity = controller.get()
         val requests = mutableListOf<String>()
         val selected = mutableStateOf("x")
         val state = parseState(JSONObject("""
             {"v":1,"type":"state","epoch":"e","seq":2,"selected":"x",
-             "sources":[{"id":"x","app":"Chrome"},{"id":"y","app":"Spotify"},{"id":"z","app":"Edge"}],
+             "sources":[{"id":"x","app":"Chrome","playback":"playing"},
+                        {"id":"y","app":"Spotify"},{"id":"z","app":"Edge","playback":"playing"}],
              "volume":17}
         """))
         activity.setContent {

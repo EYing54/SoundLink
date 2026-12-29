@@ -28,12 +28,14 @@ using (var browser = new ClientWebSocket())
         Console.Error.WriteLine("PASS reject WebSocket upgrade with browser Origin");
     }
 }
-await using (var second = new LinkServer(new LinkIdentity(LinkIdentity.CreateCertificate())))
+var temporaryIdentity = new LinkIdentity(LinkIdentity.CreateCertificate());
+await using (var second = new LinkServer(temporaryIdentity))
 {
     await second.StartAsync();
     if (second.Port is 42818 or 0 || second.Port == server.Port)
         throw new InvalidOperationException("Port fallback failed");
     Console.Error.WriteLine("PASS occupied default port, fallback to dynamic port");
+    await QueueBroadcastProbe.CheckAsync(second, temporaryIdentity);
 }
 Console.WriteLine(server.Fingerprint);
 using var held = new ClientWebSocket();
@@ -138,7 +140,7 @@ while (Console.ReadLine() is { } command)
             // Simulate a provider that never finishes or supersedes a read.
             server.OnMessage = async (json, ct) =>
             {
-                if (Protocol.GetLibraryRead(json) != null) await Task.Delay(Timeout.Infinite, ct);
+                if (Protocol.Inspect(json).Read != null) await Task.Delay(Timeout.Infinite, ct);
                 return await library.HandleAsync(json, ct);
             };
             Console.WriteLine("ok");

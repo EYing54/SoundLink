@@ -70,8 +70,8 @@ private class PcTrust(private val expected: String?) : X509TrustManager {
     }.socketFactory
 }
 
-// Only for first pairing by IP. The result, like DNS-SD, is an untrusted candidate
-// until BOTH PAKE confirmations have bound this certificate and the phone key.
+// Like DNS-SD, this only provides a candidate. The subsequent pinned connection
+// must still authenticate with a saved pairing or complete the PIN exchange.
 internal fun probeCertificate(device: PcDevice): String {
     val trust = PcTrust(null)
     Socket(Proxy.NO_PROXY).use { raw ->

@@ -118,12 +118,13 @@ internal fun PlaylistDrawer(
     enabled: Boolean, edge: Dp, viewport: Dp, source: Source?,
     onPlay: (Source, QueueItem) -> Unit, library: LibraryBrowser? = null,
     onRefresh: (() -> Unit)? = null, refreshing: Boolean = false,
+    drawerSession: Int = 0,
     content: @Composable () -> Unit
 ) {
     val scope = rememberCoroutineScope()
     val density = LocalDensity.current
     val range = (viewport * .57f - DrawerMargin - DrawerPeek).coerceAtLeast(1.dp)
-    val motion = remember(scope, enabled, range, density) {
+    val motion = remember(scope, enabled, range, density, drawerSession) {
         with(density) { DrawerMotion(scope, range.toPx(), 440.dp.toPx()) }
     }
     DisposableEffect(motion) { onDispose { motion.dispose() } }

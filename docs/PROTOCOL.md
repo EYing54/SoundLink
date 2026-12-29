@@ -1,13 +1,13 @@
 # SoundLink 通信协议 v1
 
-本文记录 0.4.1 的实际实现。代码入口包括 Windows 的 `Transport/LinkServer.cs`、`Transport/Handshake.cs`、`Protocol.cs` 以及 Android 的 `transport/`、`MediaProtocol.kt`、`RemoteViewModel.kt`。电脑后台保存实际的媒体状态，手机发出播放指令。
+本文记录当前源码的协议实现。代码入口包括 Windows 的 `Transport/LinkServer.cs`、`Transport/Handshake.cs`、`Protocol.cs` 以及 Android 的 `transport/`、`MediaProtocol.kt`、`RemoteViewModel.kt`。电脑后台保存实际的媒体状态，手机发出播放指令。
 
 ## 发现与身份
 
 - Windows DNS-SD 发布 `_soundlink._tcp.local`，TXT 的 `v` 为 `1`，`id` 为 TLS 叶证书原始 DER 的 SHA-256 小写十六进制字符串。默认 TCP 端口 42818，冲突时取动态端口。Android NSD 先过滤不符合局域网策略的地址，同一电脑保留多个候选，优先选局域网 IPv4。缓存地址尝试与发现并行，每轮发现窗口为 18 秒。地址证书不符时继续寻找原指纹，已验证身份的电脑明确拒绝授权时显示重新配对入口。手动地址仅接受局域网 IPv4 和可选端口。
 - 客户端直连 `wss://<局域网地址>:<端口>/link/v1`。OkHttp 使用固定逻辑主机名并直接解析到指定 IP，禁用代理与跳转。服务端只处理来自本地地址、不带 Origin 的 HTTPS WebSocket 升级请求。名称、IP 和发现记录均不足以授权。
 - 身份验证采用固定电脑证书、手机签名挑战与首次 PIN 配对。与早期方案有一处调整，手机使用 Android Keystore 中不可导出的 P-256 私钥签名，应用层验证签名，无需为手机签发 TLS 客户端证书。Windows 使用当前用户的 DPAPI 加密保存电脑证书及已配对手机的公钥指纹。
-- 搜索提供候选证书指纹。手动地址会先探测证书，在得到候选指纹后主动拒绝探测握手，再按指纹发起正式连接。首次配对通过 J-PAKE 将候选电脑身份、手机公钥和 PIN 绑定。只有配对通过后才会记住电脑身份，后续重连严格核对固定指纹。
+- 搜索提供候选证书指纹。手动地址会先探测证书，在得到候选指纹后主动拒绝探测握手，再按指纹发起正式连接。匹配已保存电脑时，手机尝试用原密钥重连，电脑明确拒绝授权时提供重新配对入口。陌生指纹即使来自旧 IP 也要重新配对。首次配对通过 J-PAKE 将候选电脑身份、手机公钥和 PIN 绑定。只有配对通过后才会记住电脑身份，后续重连严格核对固定指纹。
 
 ## 握手
 
@@ -24,7 +24,7 @@
 下列为示例，实际标识符由运行中的程序生成。
 
 ```json
-{"v":1,"type":"hello"}
+{"v":1,"type":"hello","queueRefs":true}
 {"v":1,"type":"state","epoch":"bootA","seq":27,"selected":"s1","volume":42,"volumeEpoch":"out1","sources":[{"id":"s1","app":"Spotify","title":"暮色航线","artist":"SoundLink","mediaId":"m1","artId":"art1","isIcon":false,"playback":"playing","positionMs":93000,"durationMs":231000,"rate":1,"canPlay":true,"canPause":true,"canPrevious":true,"canNext":true,"canSeek":true}]}
 {"v":1,"type":"command","epoch":"bootA","id":"req1","action":"seek","target":"s1","mediaId":"m1","value":100000}
 {"v":1,"type":"result","id":"req1","status":"ok","code":"OK","seq":28}
@@ -35,7 +35,7 @@
 
 | 消息或动作 | 字段和行为 |
 | --- | --- |
-| hello / state | 初次返回完整状态，有变更时继续推送完整状态。客户端在同一连接只应用同一 epoch 下更新的 seq。重连丢弃旧快照和未发送动作。 |
+| hello / state | 每次 hello 都返回完整状态。正常推送只应用同一 epoch 下更大的 seq，重新同步时也接受相同 seq 的完整状态。重连丢弃旧快照和未发送动作。 |
 | play / pause / previous / next | target 指向当前选中会话。客户端在可用时携带 mediaId，电脑在队列取出后再次验证并检查能力位。已换曲时返回 STALE_MEDIA。 |
 | selectSource | target 为新会话。mode 为 autoPlay 或 selectOnly。发送端按自己的设置选择模式。确认结果看 state，两端收到状态后只更新界面。 |
 | launchers / launcherId | state 里的 launchers 是电脑本地生成的启动清单。手机保存所选 ID，按 launcherId 合并运行中的会话。未运行的目标也能通过 selectSource 选择，手机不会提供启动路径和参数。 |
@@ -46,6 +46,14 @@
 | result | status 为 ok 或 error，code 给出原因。seq 表示处理时的状态序号，不能替代新状态。 |
 
 每条 command 使用新的 UUID 和当前 epoch。电脑合并处理中及最近 256 条已完成的同 ID、同原文请求，拒绝复用同 ID 提交不同正文。设备重连时不重放旧播放操作。媒体和选择过期会返回 STALE_MEDIA、STALE_STATE 或 STALE_EPOCH。SOURCE_GONE、UNSUPPORTED、PAUSE_FAILED、PLAY_FAILED、AMBIGUOUS_PLAYBACK、NO_VOLUME、TIMEOUT 等错误分别反馈给操作端。
+
+### 本地队列复用与前台同步
+
+从 0.4.2 起，手机在 hello 中声明 `queueRefs: true`。电脑按连接单独记录已成功发送的本地队列。旧手机未声明支持时，电脑一直发送完整状态。旧电脑忽略该字段，手机照常读取完整状态。
+
+当 `launch:local` 的非空队列与上次一致，且 epoch 相同、seq 递增时，电脑可以在 state 顶层发送 `reuseLocalQueue: true`，同时将该音源的 `queue` 置为 `[]`。手机沿用上次的本地队列，即使当前选中其他音源。曲目、顺序、当前项标记变化或列表清空时发送完整状态。未标记复用时，空数组表示清空。手机缺少对应队列时重新发送 hello 获取完整状态。
+
+手机开启自动连接且已连上电脑时，进入后台最多保留连接 15 秒，期间忽略推送。返回前台会发送 hello，等到完整状态后恢复操作。3 秒内未同步成功则断开并按正常流程重连。
 
 ## 播放器队列与账号歌单
 

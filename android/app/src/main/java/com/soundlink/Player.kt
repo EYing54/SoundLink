@@ -74,7 +74,8 @@ import kotlin.math.roundToLong
 internal fun Player(vm: RemoteViewModel) {
     val media = vm.media
     val source = media?.current
-    val offline = vm.connection != Connection.Connected
+    // A brief return keeps the last cover and layout while controls resync.
+    val offline = media == null
     val roomyText = LocalDensity.current.fontScale > 1.2f
     BoxWithConstraints(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
         val wide = maxWidth >= 630.dp && maxWidth > maxHeight
@@ -92,8 +93,9 @@ internal fun Player(vm: RemoteViewModel) {
         val scroll = rememberScrollState()
         val expanded = vm.panel == Panel.Devices
         val bodyHeight = (h - 48.dp).coerceAtLeast(1.dp)
-        PlaylistDrawer(!offline && !expanded && !vm.switchPending, drawerWidth(edge, width),
-            h, source, vm::playQueue, vm.library, vm::refreshLocal, vm.refreshingLocal) {
+        PlaylistDrawer(vm.connection == Connection.Connected && !expanded && !vm.switchPending, drawerWidth(edge, width),
+            h, source, vm::playQueue, vm.library, vm::refreshLocal, vm.refreshingLocal,
+            drawerSession = vm.drawerSession) {
             Column(Modifier.fillMaxSize().clipToBounds(), horizontalAlignment = Alignment.CenterHorizontally) {
                 DeviceBar(vm, expanded, width, padding, h)
                 // Keep the resting geometry while the menu pushes the whole player down.
@@ -136,7 +138,7 @@ private fun DeviceBar(vm: RemoteViewModel, expanded: Boolean, width: Dp, padding
     val c = MaterialTheme.colorScheme
     val label = when (vm.connection) {
         Connection.Connected -> vm.pc?.name ?: "已连接"
-        Connection.Connecting -> "正在连接"
+        Connection.Connecting -> if (vm.media == null) "正在连接" else "正在同步"
         Connection.Searching -> "正在重连"
         Connection.Pairing -> "正在配对"
         Connection.Offline -> "选择电脑"
@@ -283,13 +285,14 @@ private fun CoverLayer(frame: ArtworkFrame) {
 
 @Composable
 private fun Controls(vm: RemoteViewModel, media: MediaState?, compact: Boolean) {
-    if (vm.connection != Connection.Connected || media == null) {
+    if (media == null) {
         Offline(vm)
         return
     }
     val source = media.current
     val space = if (compact) 3.dp else 10.dp
-    val locked = vm.switchPending || vm.refreshingLocal
+    val synced = vm.connection == Connection.Connected
+    val locked = !synced || vm.switchPending || vm.refreshingLocal
     Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(space)) {
         Column(horizontalAlignment = Alignment.CenterHorizontally) {
@@ -298,8 +301,8 @@ private fun Controls(vm: RemoteViewModel, media: MediaState?, compact: Boolean) 
             }
             Transport(source, vm::playback, compact, locked)
         }
-        SourceDial(media.sources, media.selected, vm.pendingSourceId, vm::changeSource)
-        key(media.epoch) { OutputVolume(media.volume, media.volumeEpoch, vm::volume) }
+        SourceDial(media.sources, media.selected, vm.pendingSourceId, synced, vm::changeSource)
+        key(media.epoch) { OutputVolume(media.volume, media.volumeEpoch, synced, vm::volume) }
     }
 }
 
@@ -466,10 +469,10 @@ private fun Progress(source: Source?, at: Long, seek: (Source, Long) -> Unit, lo
 }
 
 @Composable
-internal fun OutputVolume(volume: Int, epoch: String?, setVolume: (String, Int) -> Unit) {
+internal fun OutputVolume(volume: Int, epoch: String?, enabled: Boolean = true, setVolume: (String, Int) -> Unit) {
     // Discard the old Slider, its active pointer and optimistic value together.
     key(epoch) {
-        Volume(volume, epoch != null) { value -> epoch?.let { setVolume(it, value) } }
+        Volume(volume, enabled && epoch != null) { value -> epoch?.let { setVolume(it, value) } }
     }
     if (volume in 0..100 && epoch == null) {
         Text("调节音量需要更新手机和电脑两端的 SoundLink",

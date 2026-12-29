@@ -13,6 +13,7 @@ using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.Logging;
+using SoundLink.Media;
 
 namespace SoundLink.Transport;
 
@@ -321,7 +322,8 @@ public sealed class LinkServer : IAsyncDisposable
                     count = 0;
                 }
                 if (++count > 60) break;
-                if (Envelope(json, "unpair"))
+                var request = Protocol.Inspect(json);
+                if (request.Type == "unpair")
                 {
                     // Only the authenticated owner can remove this phone. No target is accepted.
                     Invalidate(stopping: false, phone, peer);
@@ -330,7 +332,7 @@ public sealed class LinkServer : IAsyncDisposable
                     break;
                 }
                 if (OnMessage is not { } handler) continue;
-                if (Protocol.GetLibraryRead(json) is { } query)
+                if (request.Read is { } query)
                 {
                     // The handler posts to the dispatcher before yielding. Let
                     // the receive loop continue while a provider is waiting on
@@ -342,9 +344,10 @@ public sealed class LinkServer : IAsyncDisposable
                         queries.Add(ReplyToQueryAsync(peer, handler, json, abort));
                     continue;
                 }
+                if (request.Type == "hello") peer.BeginHello(request.QueueRefs);
                 var reply = await handler(json, abort);
-                if ((Envelope(json, "command") && Envelope(reply, "result", success: true)) ||
-                    Envelope(reply, "library", success: true, action: "play"))
+                if ((request.Type == "command" && Succeeded(reply, "result")) ||
+                    (request.Type == "library" && Succeeded(reply, "library", action: "play")))
                 {
                     bool changed;
                     lock (_gate)
@@ -354,7 +357,7 @@ public sealed class LinkServer : IAsyncDisposable
                     }
                     if (changed) ClientsChanged?.Invoke();
                 }
-                if (!string.IsNullOrEmpty(reply)) await peer.SendAsync(reply, abort);
+                if (!string.IsNullOrEmpty(reply)) await peer.SendReplyAsync(reply, abort, request.QueueRefs);
             }
         }
         catch (Exception e) when (e is IOException or OperationCanceledException or WebSocketException
@@ -395,7 +398,7 @@ public sealed class LinkServer : IAsyncDisposable
     private bool Current(long generation, string phone) =>
         _active && generation >= _invalidated && generation >= _revoked.GetValueOrDefault(phone);
 
-    private static bool Envelope(string json, string type, bool success = false, string? action = null)
+    private static bool Succeeded(string json, string type, string? action = null)
     {
         try
         {
@@ -406,7 +409,7 @@ public sealed class LinkServer : IAsyncDisposable
                 v.TryGetInt32(out var version) && version == 1 &&
                 obj.TryGetProperty("type", out var t) && t.ValueKind == JsonValueKind.String && t.ValueEquals(type) &&
                 (action == null || (obj.TryGetProperty("action", out var a) && a.ValueKind == JsonValueKind.String && a.ValueEquals(action))) &&
-                (!success || (obj.TryGetProperty("status", out var s) && s.ValueKind == JsonValueKind.String && s.ValueEquals("ok")));
+                obj.TryGetProperty("status", out var s) && s.ValueKind == JsonValueKind.String && s.ValueEquals("ok");
         }
         catch (JsonException) { return false; }
     }
@@ -458,13 +461,21 @@ public sealed class LinkServer : IAsyncDisposable
         return phone;
     }
 
-    public async Task BroadcastAsync(string json)
+    public Task BroadcastAsync(MediaState state)
+    {
+        var frame = new Protocol.StateBroadcast(state);
+        return BroadcastAsync(peer => peer.SendStateAsync(frame));
+    }
+
+    public Task BroadcastAsync(string json) => BroadcastAsync(peer => peer.SendAsync(json, CancellationToken.None));
+
+    private async Task BroadcastAsync(Func<Peer, Task> send)
     {
         Peer[] snapshot;
         lock (_gate) snapshot = _online.ToArray();
         await Task.WhenAll(snapshot.Select(async peer =>
         {
-            try { await peer.SendAsync(json, CancellationToken.None).ConfigureAwait(false); }
+            try { await send(peer).ConfigureAwait(false); }
             catch (Exception e) when (e is IOException or OperationCanceledException or WebSocketException
                 or InvalidOperationException)
             {
@@ -480,6 +491,11 @@ public sealed class LinkServer : IAsyncDisposable
         private static readonly UTF8Encoding Utf8 = new(false, true);
         private readonly SemaphoreSlim _sending = new(1);
         private readonly byte[] _input = new byte[16 * 1024];
+        private volatile Protocol.QueueHistory? _queues;
+
+        // Invalidate immediately on receipt. An in-flight writer can update only
+        // its captured history, never the one belonging to the new hello.
+        internal void BeginHello(bool queueRefs) => _queues = queueRefs ? new Protocol.QueueHistory() : null;
 
         internal async Task<string> ReceiveAsync(CancellationToken ct)
         {
@@ -494,16 +510,29 @@ public sealed class LinkServer : IAsyncDisposable
             throw new InvalidDataException();
         }
 
-        internal async Task SendAsync(string text, CancellationToken ct)
+        internal Task SendAsync(string text, CancellationToken ct) => SendReplyAsync(text, ct, false);
+
+        internal Task SendReplyAsync(string text, CancellationToken ct, bool queueRefs) =>
+            SendLockedAsync(ct, async token =>
+            {
+                await socket.SendAsync(Utf8.GetBytes(text).AsMemory(), WebSocketMessageType.Text, true, token);
+                if (queueRefs) _queues?.Enable(text);
+            });
+
+        internal Task SendStateAsync(Protocol.StateBroadcast frame) =>
+            SendLockedAsync(session.Token, async token =>
+            {
+                var history = _queues;
+                await socket.SendAsync(frame.Bytes(history), WebSocketMessageType.Text, true, token);
+                history?.Sent(frame);
+            });
+
+        private async Task SendLockedAsync(CancellationToken ct, Func<CancellationToken, ValueTask> send)
         {
             using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
             deadline.CancelAfter(TimeSpan.FromSeconds(8));
             await _sending.WaitAsync(deadline.Token);
-            try
-            {
-                await socket.SendAsync(Utf8.GetBytes(text).AsMemory(), WebSocketMessageType.Text, true,
-                    deadline.Token);
-            }
+            try { await send(deadline.Token); }
             finally { _sending.Release(); }
         }
 

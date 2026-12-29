@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using SoundLink;
 using SoundLink.Media;
 
@@ -8,6 +9,9 @@ var cases = new (string Name, Func<Fixture, Task> Run)[]
     ("Hello transmits the selected media and capabilities", Hello),
     ("Hello reflects updated state and no available source", Empty),
     ("Catalog and playlist use stable IDs, not local paths", PlaylistState),
+    ("Only a v1 hello can opt in to local queue references", QueueNegotiation),
+    ("A shared broadcast reuses only the requesting connection's unchanged local queue", QueueBroadcast),
+    ("New hellos and late broadcasts cannot establish an outdated queue", QueueResync),
     ("Queue selection requires a bounded item ID and no positional argument", QueueCommand),
     ("Only the selected artwork can be requested", Artwork),
     ("Artwork payload limit is inclusive at 512 KiB", ArtworkSize),
@@ -64,7 +68,7 @@ static Task LibraryReads(Fixture _)
     const string prefix = """{"v":1,"type":"library","id":"req","target":"player","action":""";
     foreach (string action in new[] { "queue", "playlists", "open", "more" })
     {
-        var read = Protocol.GetLibraryRead(prefix + JsonSerializer.Serialize(action) + "}")
+        var read = Protocol.Inspect(prefix + JsonSerializer.Serialize(action) + "}").Read
             ?? throw new InvalidOperationException(action);
         using var packet = JsonDocument.Parse(read.RateLimited());
         var data = packet.RootElement;
@@ -80,7 +84,7 @@ static Task LibraryReads(Fixture _)
     foreach (var message in new[] { "null", "{", Command("pause"), prefix + "\"play\"}",
         prefix + "\"queue\",\"action\":\"play\"}", prefix + "\"open\",\"type\":\"command\"}",
         prefix + "\"open\",\"v\":2}", prefix + "\"open\",\"id\":null}" })
-        Equal(null, Protocol.GetLibraryRead(message));
+        Equal(null, Protocol.Inspect(message).Read);
     return Task.CompletedTask;
 }
 
@@ -149,6 +153,104 @@ static async Task PlaylistState(Fixture f)
     Equal("opaque", queue[0].GetProperty("id").GetString());
     Equal(true, queue[0].GetProperty("current").GetBoolean());
     Equal("朝阳", queue[1].GetProperty("title").GetString());
+}
+
+static async Task QueueNegotiation(Fixture f)
+{
+    const string hello = """{"v":1,"type":"hello","queueRefs":true}""";
+    Equal(true, Protocol.Inspect(hello).QueueRefs);
+    foreach (var message in new[] { Fixture.HelloPacket, """{"v":1,"type":"hello","queueRefs":false}""",
+        """{"v":1,"type":"hello","queueRefs":"true"}""", """{"v":1,"type":"hello","queueRefs":1}""",
+        """{"v":2,"type":"hello","queueRefs":true}""", """{"v":1,"type":"command","queueRefs":true}""",
+        """{"v":1,"type":"hello","type":"library","queueRefs":true}""", "null", "{" })
+        Equal(false, Protocol.Inspect(message).QueueRefs);
+    await PlaylistState(f);
+    Equal((await f.Read(Fixture.HelloPacket)).GetRawText(), (await f.Read(hello)).GetRawText());
+}
+
+static void CheckFrame(Protocol.StateBroadcast frame, Protocol.QueueHistory? history, bool reuse)
+{
+    var actual = JsonNode.Parse(frame.Bytes(history).Span)!.AsObject();
+    if (reuse) Equal(true, actual["reuseLocalQueue"]!.GetValue<bool>());
+    Equal(reuse, actual.Remove("reuseLocalQueue"));
+    var expected = frame.State;
+    if (reuse)
+        expected = expected with { Sources = expected.Sources.Select(s =>
+            s.Id == "launch:local" ? s with { Queue = [] } : s).ToArray() };
+    // No other fields, including other sources' queues, may change on the wire.
+    Equal(true, JsonNode.DeepEquals(JsonNode.Parse(Protocol.Encode(expected)), actual));
+}
+
+static async Task QueueBroadcast(Fixture f)
+{
+    await PlaylistState(f);
+    var local = f.State.Sources[0];
+    var external = new MediaSource { Id = "web", App = "Other", Queue = [new("web-1", "other", null, true)] };
+    var history = new Protocol.QueueHistory();
+    history.Enable(Protocol.Encode(f.State));
+    var newcomer = new Protocol.QueueHistory();
+    newcomer.Enable(Protocol.Encode(f.State with { Sources = [] }));
+    void Deliver(MediaSource? source, bool reuse)
+    {
+        f.State = f.State with { Seq = f.State.Seq + 1, Selected = external.Id,
+            Sources = source == null ? [external] : [external, source] };
+        var frame = new Protocol.StateBroadcast(f.State);
+        CheckFrame(frame, history, reuse);
+        CheckFrame(frame, null, false);
+        CheckFrame(frame, newcomer, false); // A failed or unsent frame can't advance this connection.
+        history.Sent(frame);
+    }
+    Deliver(local, true);
+    Deliver(local with { PositionMs = 500 }, true);
+    Deliver(local with { Queue = local.Queue.ToArray() }, true);
+    local = local with { Queue = local.Queue.Select(q => q with { Current = !q.Current }).ToArray() };
+    Deliver(local, false);
+    local = local with { Queue = local.Queue.Reverse().ToArray() };
+    Deliver(local, false);
+    Deliver(local with { Queue = [] }, false);
+    Deliver(local, false);
+    Deliver(null, false);
+    Deliver(local, false);
+    f.State = f.State with { Epoch = "restart", Seq = 0 };
+    Deliver(local, false);
+    Deliver(local, true);
+
+    var hundred = new MediaSource
+    {
+        Id = "launch:local", App = "本地音乐", PositionMs = 500,
+        Queue = Enumerable.Range(1, 100).Select(i => new QueueItem(i.ToString(), $"Track {i}", "Artist", i == 1)).ToArray()
+    };
+    var first = new MediaState { Selected = hundred.Id, Seq = 1, Sources = [hundred] };
+    history.Sent(new Protocol.StateBroadcast(first));
+    var progress = new Protocol.StateBroadcast(first with { Seq = 2, Sources = [hundred with { PositionMs = 1000 }] });
+    CheckFrame(progress, history, true);
+    int full = progress.Bytes(null).Length, compact = progress.Bytes(history).Length;
+    Equal(true, compact < full);
+    Console.WriteLine($"100 test tracks, progress update: {full} -> {compact} UTF-8 bytes");
+}
+
+static async Task QueueResync(Fixture f)
+{
+    await PlaylistState(f);
+    var hello = Protocol.Encode(f.State);
+    var delayed = new Protocol.StateBroadcast(f.State with { Seq = 7 });
+    var pending = new Protocol.QueueHistory();
+    pending.Enable(hello);
+    CheckFrame(delayed, pending, false);
+    pending.Sent(delayed);
+    var next = new Protocol.StateBroadcast(f.State with { Seq = 9 });
+    CheckFrame(next, pending, true);
+    pending.Sent(next);
+    var resync = new Protocol.QueueHistory();
+    var newer = new Protocol.StateBroadcast(f.State with { Seq = 11, Sources = [] });
+    CheckFrame(newer, resync, false);
+    resync.Sent(newer); // A newer state was delivered while the hello reply was still pending.
+    resync.Enable(hello);
+    resync.Sent(next); // An older broadcast, ignored by Android, must not restore the old queue.
+    var restored = new Protocol.StateBroadcast(f.State with { Seq = 12 });
+    CheckFrame(restored, resync, false);
+    resync.Sent(restored);
+    CheckFrame(new Protocol.StateBroadcast(f.State with { Seq = 13 }), resync, true);
 }
 
 static async Task QueueCommand(Fixture f)

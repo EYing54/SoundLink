@@ -179,7 +179,7 @@ public partial class MainWindow : Window
             while (!_exiting && _outgoing is { } state && _server != null)
             {
                 _outgoing = null;
-                await _server.BroadcastAsync(Protocol.Encode(state));
+                await _server.BroadcastAsync(state);
             }
         }
         catch (Exception) { if (!_exiting) ShowConnection(); }

@@ -1,6 +1,8 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using System.Threading;
 using System.Threading.Tasks;
 using SoundLink.Media;
@@ -17,10 +19,91 @@ internal sealed class Protocol(Func<MediaState> snapshot, Func<string, byte[]?> 
     private readonly Dictionary<string, (string Body, Task<string> Reply)> _requests = new();
     private readonly Queue<string> _recent = new();
 
-    public static string Encode(MediaState s) => JsonSerializer.Serialize(new
+    private const string Local = "launch:local";
+
+    private sealed class StatePacket(MediaState state, bool reuse)
     {
-        v = 1, type = "state", s.Epoch, s.Seq, s.Selected, s.Volume, s.VolumeEpoch, s.Sources, s.Launchers
-    }, Json);
+        public int V => 1;
+        public string Type => "state";
+        public string Epoch => state.Epoch;
+        public long Seq => state.Seq;
+        public string? Selected => state.Selected;
+        public int Volume => state.Volume;
+        public string VolumeEpoch => state.VolumeEpoch;
+        public IReadOnlyList<MediaSource> Sources { get; } = !reuse ? state.Sources :
+            state.Sources.Select(s => s.Id == Local ? s with { Queue = [] } : s).ToArray();
+        public IReadOnlyList<Launcher> Launchers => state.Launchers;
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+        public bool ReuseLocalQueue { get; } = reuse;
+    }
+
+    // Hello always returns a complete snapshot, including on resynchronization.
+    public static string Encode(MediaState s) => JsonSerializer.Serialize(new StatePacket(s, false), Json);
+
+    // A broadcast can serve both legacy and opted-in sockets. Encode only the
+    // variants that are actually needed, once each, directly from the snapshot.
+    internal sealed class StateBroadcast(MediaState state)
+    {
+        internal MediaState State { get; } = state;
+        internal IReadOnlyList<QueueItem>? LocalQueue { get; } =
+            state.Sources.FirstOrDefault(s => s.Id == Local)?.Queue;
+        private readonly Lazy<byte[]> _full = new(() =>
+            JsonSerializer.SerializeToUtf8Bytes(new StatePacket(state, false), Json));
+        private readonly Lazy<byte[]> _compact = new(() =>
+            JsonSerializer.SerializeToUtf8Bytes(new StatePacket(state, true), Json));
+
+        internal ReadOnlyMemory<byte> Bytes(QueueHistory? history) =>
+            history?.CanReuse(this) == true ? _compact.Value : _full.Value;
+    }
+
+    // One instance per opted-in hello, accessed under the socket's send lock.
+    // The queue array belongs to an immutable snapshot. Rescans can rebuild an
+    // equivalent array, so compare the ordered records when references differ.
+    internal sealed class QueueHistory
+    {
+        private string? _epoch;
+        private long _seq;
+        private bool _enabled;
+        private IReadOnlyList<QueueItem>? _queue;
+
+        internal void Enable(string helloReply)
+        {
+            using var doc = JsonDocument.Parse(helloReply);
+            var reply = doc.RootElement;
+            if (reply.ValueKind != JsonValueKind.Object || Text(reply, "type") != "state" ||
+                Number(reply, "v") != 1 || Text(reply, "epoch") is not { } epoch ||
+                !reply.TryGetProperty("seq", out var seq) || seq.ValueKind != JsonValueKind.Number ||
+                !seq.TryGetInt64(out long value)) return;
+            _enabled = true;
+            // A newer full broadcast may have overtaken this reply. Otherwise
+            // use the queue actually sent in hello so the first tick can reuse it.
+            if (_epoch == epoch && _seq > value) return;
+            _seq = value;
+            _epoch = epoch;
+            _queue = null;
+            if (!reply.TryGetProperty("sources", out var sources) || sources.ValueKind != JsonValueKind.Array) return;
+            foreach (var source in sources.EnumerateArray())
+            {
+                if (Text(source, "id") != Local || !source.TryGetProperty("queue", out var items) ||
+                    items.ValueKind != JsonValueKind.Array) continue;
+                _queue = items.Deserialize<QueueItem[]>(Json);
+                break;
+            }
+        }
+
+        internal bool CanReuse(StateBroadcast frame) =>
+            _enabled && _epoch == frame.State.Epoch && _seq < frame.State.Seq &&
+            _queue != null && frame.LocalQueue is { Count: > 0 } queue &&
+            (ReferenceEquals(_queue, queue) || _queue.SequenceEqual(queue));
+
+        internal void Sent(StateBroadcast frame)
+        {
+            if (_epoch == frame.State.Epoch && frame.State.Seq < _seq) return;
+            _epoch = frame.State.Epoch;
+            _seq = frame.State.Seq;
+            _queue = frame.LocalQueue;
+        }
+    }
 
     private static string? Text(JsonElement obj, string name) =>
         obj.TryGetProperty(name, out var item) && item.ValueKind == JsonValueKind.String ? item.GetString() : null;
@@ -37,23 +120,28 @@ internal sealed class Protocol(Func<MediaState> snapshot, Func<string, byte[]?> 
         }, Json);
     }
 
-    // Classify only the four read operations for concurrent dispatch. Use the
+    internal readonly record struct Request(string? Type, bool QueueRefs = false, LibraryRead? Read = null);
+
+    // Classify hello and the four concurrent read operations in one pass. Use the
     // same parser, field lookup and version checks as HandleAsync. In particular,
     // a duplicate field must never make a play look like a read to the socket.
-    internal static LibraryRead? GetLibraryRead(string message)
+    internal static Request Inspect(string message)
     {
         try
         {
             using var doc = JsonDocument.Parse(message, new JsonDocumentOptions { MaxDepth = 8 });
             var q = doc.RootElement;
-            if (q.ValueKind != JsonValueKind.Object || Number(q, "v") != 1 || Text(q, "type") != "library" ||
-                Text(q, "id") is not { Length: > 0 and <= 96 } id ||
-                Text(q, "target") is not { Length: > 0 and <= 96 } target) return null;
+            if (q.ValueKind != JsonValueKind.Object || Number(q, "v") != 1) return default;
+            var type = Text(q, "type");
+            if (type == "hello")
+                return new Request(type, q.TryGetProperty("queueRefs", out var flag) && flag.ValueKind == JsonValueKind.True);
+            if (type != "library" || Text(q, "id") is not { Length: > 0 and <= 96 } id ||
+                Text(q, "target") is not { Length: > 0 and <= 96 } target) return new Request(type);
             var action = Text(q, "action");
             return action is "queue" or "playlists" or "open" or "more"
-                ? new LibraryRead(id, target, action) : null;
+                ? new Request(type, Read: new LibraryRead(id, target, action)) : new Request(type);
         }
-        catch (JsonException) { return null; }
+        catch (JsonException) { return default; }
     }
 
     private string Result(string? id, string code) => JsonSerializer.Serialize(new

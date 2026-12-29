@@ -66,7 +66,7 @@ internal fun RemotePanel(vm: RemoteViewModel) {
                     Text(when (panel) {
                         Panel.Settings -> "设置"
                         Panel.Devices -> "连接电脑"
-                        Panel.Pin -> "配对电脑"
+                        Panel.Pin -> if (vm.pinDevice?.id?.isEmpty() == true) "连接电脑" else "配对电脑"
                     }, style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Medium,
                         modifier = Modifier.weight(1f))
                     IconButton(onClick = { vm.open(null) }) { Icon(Icons.Rounded.Close, "关闭") }
@@ -135,7 +135,9 @@ private fun Settings(vm: RemoteViewModel) {
             Modifier.clickable(role = Role.Button) { vm.open(Panel.Devices) }) {
             Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, null)
         }
-        ToggleSetting(Icons.Rounded.Sync, "自动连接上次的电脑", "打开应用时尝试重连",
+        ToggleSetting(Icons.Rounded.Sync, "自动连接上次的电脑",
+            if (options.autoConnect) "切到后台保留连接 15 秒，超时后回到应用自动重连。"
+            else "切到后台即断开，回到应用后手动连接。",
             options.autoConnect) { vm.update(options.copy(autoConnect = it)) }
     }
     Section("播放")
@@ -228,7 +230,7 @@ internal fun Devices(vm: RemoteViewModel) {
     val connected = vm.connection == Connection.Connected
     val c = MaterialTheme.colorScheme
 
-    if (!connected) Text("请在同一局域网内打开电脑端 SoundLink，选择电脑后输入 15 秒内有效的配对码。",
+    if (!connected) Text("请在同一局域网内打开电脑端 SoundLink。首次连接时，需在 15 秒内输入配对码。",
         style = MaterialTheme.typography.bodyMedium, color = c.onSurfaceVariant)
     if (current != null && !connected) {
         Row(Modifier.fillMaxWidth().padding(top = 10.dp), verticalAlignment = Alignment.CenterVertically,
@@ -346,7 +348,7 @@ private fun ManualAddress(choose: (PcDevice) -> Unit) {
             keyboardActions = KeyboardActions(onNext = { submit() })
         )
         Button(onClick = ::submit, enabled = address.isNotBlank(), modifier = Modifier.align(Alignment.End)) {
-            Text("请求配对")
+            Text("连接电脑")
         }
     }
 }
@@ -354,6 +356,7 @@ private fun ManualAddress(choose: (PcDevice) -> Unit) {
 @Composable
 private fun PairDevice(vm: RemoteViewModel) {
     val device = vm.pinDevice
+    val manual = device?.id?.isEmpty() == true
     val seconds = vm.pinSeconds
     val busy = vm.pinPending || vm.connection == Connection.Connecting
     val ready = !busy && seconds > 0
@@ -416,8 +419,11 @@ private fun PairDevice(vm: RemoteViewModel) {
             }
             Text(when {
                 busy && seconds > 0 -> "正在验证…"
+                busy && manual -> "正在连接电脑…"
                 busy -> "正在请求配对码…"
                 ready -> "配对并连接"
+                manual -> "重新连接"
+                device != null && vm.needsPairing == device.id -> "重新配对"
                 else -> "重新请求配对码"
             })
         }

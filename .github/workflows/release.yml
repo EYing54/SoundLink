@@ -1,0 +1,98 @@
+name: Publish SoundLink
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ['v*.*.*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: soundlink-release
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: github.ref_type == 'tag' || github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check release version
+        id: version
+        run: |
+          version=$(sed -n 's/^ *<Version>\([0-9.]*\)<\/Version>$/\1/p' windows/SoundLink/SoundLink.csproj)
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          [[ "$GITHUB_REF_TYPE" != tag || "$GITHUB_REF_NAME" == "v$version" ]]
+          grep -Fq "versionName = \"$version\"" android/app/build.gradle.kts
+          grep -Fxq "version = '$version'" scripts/package.py
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: '10.0.x'
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Install Android and Windows build tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y nsis
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-35" "build-tools;35.0.0"
+          (cd android && bash gradlew --version)
+          gradle_home=$(find "${GRADLE_USER_HOME:-$HOME/.gradle}/wrapper/dists" -type d -name gradle-8.11.1 -print -quit)
+          test -x "$gradle_home/bin/gradle"
+          echo "GRADLE_HOME=$gradle_home" >> "$GITHUB_ENV"
+      - name: Test and package both apps
+        run: |
+          bash scripts/verify.sh
+          python3 scripts/package.py
+      - name: Prepare download files
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          cd "dist/$VERSION"
+          sha256sum -c SHA256SUMS.txt
+          mkdir release
+          cp "Installers/Android/SoundLink-$VERSION-Android-debug.apk" release/SoundLink-Android-debug.apk
+          cp "Installers/Windows/SoundLink-$VERSION-Windows-x64-Setup.exe" release/SoundLink-Windows-x64-Setup.exe
+          cp "SoundLink-$VERSION-Windows-x64.zip" release/SoundLink-Windows-x64.zip
+          cp "SoundLink-$VERSION-source.zip" release/
+          cd release
+          sha256sum *.apk *.exe *.zip > SHA256SUMS.txt
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: soundlink
+          path: dist/${{ steps.version.outputs.version }}/release/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: soundlink
+          path: release
+      - name: Publish verified files to GitHub Releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.build.outputs.version }}
+        working-directory: release
+        run: |
+          sha256sum -c SHA256SUMS.txt
+          gh release create "v$VERSION" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "SoundLink $VERSION" --generate-notes \
+            --notes "Android 8.0+ 请下载 APK。Windows x64 请下载 Setup.exe 或便携 ZIP。测试版 APK 使用临时调试签名，可能无法覆盖安装。Windows 安装程序未签名。" \
+            SoundLink-Android-debug.apk SoundLink-Windows-x64-Setup.exe SoundLink-Windows-x64.zip \
+            "SoundLink-$VERSION-source.zip" SHA256SUMS.txt

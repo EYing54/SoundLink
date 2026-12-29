@@ -8,6 +8,7 @@ import android.security.keystore.KeyProperties
 import androidx.core.content.edit
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.asCoroutineDispatcher
@@ -131,6 +132,31 @@ open class LinkClient(context: Context) {
 
     fun providePin(pin: String): Boolean = socket?.providePin(pin) == true
 
+    internal open fun probeAddress(device: PcDevice): String = probeCertificate(device)
+
+    // A probe supplies only a candidate fingerprint, just like discovery. The real
+    // socket still pins that certificate and authenticates before remember() runs.
+    internal fun resolveManual(device: PcDevice, resolved: (PcDevice) -> Unit) {
+        require(device.id.isEmpty())
+        disconnect()
+        val ticket = generation
+        // A slow IP probe must not hold up another device's keystore operations.
+        identity.launch(Dispatchers.IO) {
+            if (ticket != generation) return@launch
+            val id = try { probeAddress(device).takeIf { it.matches(fingerprint) } }
+                catch (_: Exception) { null }
+            main.post {
+                if (ticket != generation) return@post
+                if (id == null) {
+                    onDisconnected("无法验证电脑地址，请检查 IP、端口及电脑连接设置")
+                    return@post
+                }
+                val savedName = read(id)?.takeUnless { it.name == it.host }?.name
+                resolved(device.copy(id = id, name = savedName ?: device.name))
+            }
+        }
+    }
+
     open fun connect(device: PcDevice, pairing: Boolean = false, alternatives: List<PcDevice> = emptyList()) {
         disconnect()
         val ticket = generation
@@ -156,16 +182,14 @@ open class LinkClient(context: Context) {
                 failed("AUTH:请先与这台电脑配对")
                 return@launch
             }
-            val id = try {
-                device.id.ifEmpty { probeCertificate(device) }.also { require(it.matches(fingerprint)) }
-            } catch (_: Exception) {
+            val id = device.id
+            if (!id.matches(fingerprint)) {
                 failed("无法验证电脑地址，请检查 IP、端口及电脑连接设置")
                 return@launch
             }
             // Never let deletion of an old key race with re-pairing the same PC.
             revoking[id]?.join()
             if (ticket != generation) return@launch
-            val target = device.copy(id = id)
             if (pairing && !isPaired(id)) candidateKey = id
             val key = try {
                 getKey(id, pairing)
@@ -173,17 +197,17 @@ open class LinkClient(context: Context) {
                 failed(if (!pairing) "AUTH:手机密钥不可用，请重新配对" else "PAIR:无法使用手机的安全密钥")
                 return@launch
             }
-            val link = LinkSocket(target, key, pairing, onReady = {
+            val link = LinkSocket(device, key, pairing, onReady = {
                 current {
-                    remember(target)
+                    remember(device)
                     // A completed key is owned by the paired device. A later
                     // disconnect must not delete it ahead of the signed unpair.
                     worker.execute { candidateKey = null }
-                    onConnected(target)
+                    onConnected(device)
                 }
             }, onText = { text -> current { onMessage(text) } }, onError = ::failed,
-                onPinRequired = { millis -> current { onPinRequired(target, digest(key.public.encoded), millis) } })
-            // Serialize publication with disconnect(), even for a slow manual probe.
+                onPinRequired = { millis -> current { onPinRequired(device, digest(key.public.encoded), millis) } })
+            // Serialize publication with disconnect(), even for slow keystore access.
             current {
                 connectingId = id
                 socket = link

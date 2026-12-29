@@ -183,6 +183,20 @@ internal fun parseState(data: JSONObject, receivedAt: Long = SystemClock.elapsed
 
 internal fun packet(type: String): JSONObject = JSONObject().put("v", 1).put("type", type)
 
+// Only an explicit reference may inherit a queue. A missing or empty queue on
+// an ordinary state (including a legacy PC's reply) always clears the list.
+internal fun parseUpdate(
+    data: JSONObject, previous: MediaState?, receivedAt: Long = SystemClock.elapsedRealtime()
+): MediaState? {
+    val next = parseState(data, receivedAt)
+    if (data.opt("reuseLocalQueue") != true) return next
+    if (previous == null || previous.epoch != next.epoch || previous.seq >= next.seq) return null
+    val queue = previous.sources.singleOrNull { it.id == "launch:local" }?.queue
+    if (queue.isNullOrEmpty()) return null
+    val local = next.sources.singleOrNull { it.id == "launch:local" } ?: return null
+    return next.copy(sources = next.sources.map { if (it === local) it.copy(queue = queue) else it })
+}
+
 // Tag a gesture with the output device on which the press began. A second
 // gesture may legitimately target the last value reported before the first.
 internal fun volumeCommand(state: MediaState, startEpoch: String, value: Int): JSONObject? {
