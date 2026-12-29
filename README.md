@@ -18,7 +18,7 @@
 | Windows x64 安装版 | `SoundLink-Windows-x64-Setup.exe` |
 | Windows x64 便携版 | `SoundLink-Windows-x64.zip`，完整解压后运行 |
 
-同一版本的 `SHA256SUMS.txt` 可用于核对下载文件。GitHub 自动生成的 **Source code** 压缩包仅包含源码。
+发布页的 `SHA256SUMS.txt` 列出了上表三个文件的校验值。需要源码时，可下载 GitHub 自动生成的 **Source code** 压缩包。
 
 ## 使用
 

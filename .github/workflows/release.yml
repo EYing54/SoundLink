@@ -62,9 +62,8 @@ jobs:
           cp "Installers/Android/SoundLink-$VERSION-Android-debug.apk" release/SoundLink-Android-debug.apk
           cp "Installers/Windows/SoundLink-$VERSION-Windows-x64-Setup.exe" release/SoundLink-Windows-x64-Setup.exe
           cp "SoundLink-$VERSION-Windows-x64.zip" release/SoundLink-Windows-x64.zip
-          cp "SoundLink-$VERSION-source.zip" release/
           cd release
-          sha256sum *.apk *.exe *.zip > SHA256SUMS.txt
+          sha256sum SoundLink-Android-debug.apk SoundLink-Windows-x64-Setup.exe SoundLink-Windows-x64.zip > SHA256SUMS.txt
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: soundlink
@@ -94,5 +93,4 @@ jobs:
           gh release create "v$VERSION" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
             --title "SoundLink $VERSION" --generate-notes \
             --notes "Android 8.0+ 请下载 APK。Windows x64 请下载 Setup.exe 或便携 ZIP。测试版 APK 使用临时调试签名，可能无法覆盖安装。Windows 安装程序未签名。" \
-            SoundLink-Android-debug.apk SoundLink-Windows-x64-Setup.exe SoundLink-Windows-x64.zip \
-            "SoundLink-$VERSION-source.zip" SHA256SUMS.txt
+            SoundLink-Android-debug.apk SoundLink-Windows-x64-Setup.exe SoundLink-Windows-x64.zip SHA256SUMS.txt
